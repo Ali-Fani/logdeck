@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useSyncExternalStore } from "react";
 
 import { seedStatsHistory, seedSystemHistory } from "@/lib/logdeck-demo/store";
 
@@ -6,29 +6,23 @@ import type { ContainerStats } from "../types";
 
 export const MAX_SAMPLES = 60;
 
-export interface StatsSample {
-	cpu: number;
-	memoryPercent: number;
-}
-
-export type StatsHistoryMap = Record<string, StatsSample[]>;
+export type StatsHistoryMap = Record<string, number[]>;
 
 /**
  * Append the latest sample for each container, capping every buffer at
  * MAX_SAMPLES (oldest dropped) and evicting containers no longer present.
  */
 export function appendSamples(
-	history: StatsHistoryMap,
-	stats: ContainerStats[],
-): StatsHistoryMap {
-	const next: StatsHistoryMap = {};
-	for (const stat of stats) {
-		next[stat.id] = [
-			...(history[stat.id] ?? []),
-			{ cpu: stat.cpu_percent, memoryPercent: stat.memory_percent },
-		].slice(-MAX_SAMPLES);
-	}
-	return next;
+  history: StatsHistoryMap,
+  stats: ContainerStats[],
+) {
+  const next: StatsHistoryMap = {};
+  for (const stat of stats) {
+    next[stat.id] = [...(history[stat.id] ?? []), stat.cpu_percent].slice(
+      -MAX_SAMPLES,
+    );
+  }
+  return next;
 }
 
 // Buffers live at module scope so history survives component unmounts within
@@ -37,30 +31,45 @@ export function appendSamples(
 let containerHistory: StatsHistoryMap = seedStatsHistory();
 let lastContainerStats: ContainerStats[] | undefined;
 
+// Hooks read the buffers through useSyncExternalStore; appending notifies them.
+const listeners = new Set<() => void>();
+
+function subscribe(listener: () => void) {
+  listeners.add(listener);
+  return () => {
+    listeners.delete(listener);
+  };
+}
+
+function notify() {
+  for (const listener of listeners) {
+    listener();
+  }
+}
+
 export function useContainerStatsHistory(
-	stats: ContainerStats[] | undefined,
+  stats: ContainerStats[] | undefined,
 ): StatsHistoryMap {
-	const [history, setHistory] = useState<StatsHistoryMap>(
-		() => containerHistory,
-	);
+  const history = useSyncExternalStore(
+    subscribe,
+    () => containerHistory,
+    () => containerHistory,
+  );
 
-	useEffect(() => {
-		if (stats && stats !== lastContainerStats) {
-			lastContainerStats = stats;
-			const appended = appendSamples(containerHistory, stats);
-			// Keep the seeded trail for containers appendSamples evicted only if
-			// they are genuinely gone; appendSamples already handles that.
-			containerHistory = appended;
-		}
-		setHistory(containerHistory);
-	}, [stats]);
+  useEffect(() => {
+    if (stats && stats !== lastContainerStats) {
+      lastContainerStats = stats;
+      containerHistory = appendSamples(containerHistory, stats);
+      notify();
+    }
+  }, [stats]);
 
-	return history;
+  return history;
 }
 
 export interface SystemUsageSample {
-	cpuPercent: number;
-	memoryPercent: number;
+  cpuPercent: number;
+  memoryPercent: number;
 }
 
 let systemHistory: SystemUsageSample[] = seedSystemHistory();
@@ -71,19 +80,21 @@ let lastSystemSample: SystemUsageSample | undefined;
  * sample reference changes, capped at MAX_SAMPLES.
  */
 export function useSystemUsageHistory(
-	sample: SystemUsageSample | undefined,
+  sample: SystemUsageSample | undefined,
 ): SystemUsageSample[] {
-	const [history, setHistory] = useState<SystemUsageSample[]>(
-		() => systemHistory,
-	);
+  const history = useSyncExternalStore(
+    subscribe,
+    () => systemHistory,
+    () => systemHistory,
+  );
 
-	useEffect(() => {
-		if (sample && sample !== lastSystemSample) {
-			lastSystemSample = sample;
-			systemHistory = [...systemHistory, sample].slice(-MAX_SAMPLES);
-		}
-		setHistory(systemHistory);
-	}, [sample]);
+  useEffect(() => {
+    if (sample && sample !== lastSystemSample) {
+      lastSystemSample = sample;
+      systemHistory = [...systemHistory, sample].slice(-MAX_SAMPLES);
+      notify();
+    }
+  }, [sample]);
 
-	return history;
+  return history;
 }

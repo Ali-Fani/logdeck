@@ -17,10 +17,15 @@ type LogEntry struct {
 	Raw               string            `json:"raw"`    // Original log line
 	Fields            map[string]string `json:"fields,omitempty"`
 	ContinuationCount int               `json:"continuationCount,omitempty"`
+	// Set on live streams, which are emitted line by line: the line folds
+	// into the entry emitted just before it. Grouped responses never set it.
+	Continuation bool `json:"continuation,omitempty"`
 	// Set only on aggregated multi-container streams; omitempty keeps the
 	// single-container payload unchanged.
 	ContainerID   string `json:"containerId,omitempty"`
 	ContainerName string `json:"containerName,omitempty"`
+	// Set on stored entries, where the same name can exist on several hosts.
+	Host string `json:"host,omitempty"`
 }
 
 // LogLevel represents the severity of a log entry
@@ -37,16 +42,63 @@ const (
 	LogLevelUnknown LogLevel = "UNKNOWN"
 )
 
-// LogLevelRegexes are patterns to detect log levels in messages
-var LogLevelRegexes = map[LogLevel]*regexp.Regexp{
-	LogLevelTrace: regexp.MustCompile(`(?i)\b(trace|trc)\b`),
-	LogLevelDebug: regexp.MustCompile(`(?i)\b(debug|dbg)\b`),
-	LogLevelInfo:  regexp.MustCompile(`(?i)\b(info|inf|notice|log)\b`),
-	LogLevelWarn:  regexp.MustCompile(`(?i)\b(warn|warning|wrn)\b`),
-	LogLevelError: regexp.MustCompile(`(?i)\b(error|err|fail|failed|exception)\b`),
-	LogLevelFatal: regexp.MustCompile(`(?i)\b(fatal|critical|crit)\b`),
-	LogLevelPanic: regexp.MustCompile(`(?i)\b(panic|emergency)\b`),
+// exceptionName matches a class name such as "TypeError" or "NullPointerException".
+const exceptionName = `[A-Z]\w*(?:Error|Exception)\b`
+
+// levelWords is the keyword fallback, most severe first, so a message
+// mentioning several levels is classified by the worst one. Phrases are failure
+// wording with no level keyword; they are plain substrings because as regex
+// alternations they slowed every match. Words are substrings every match of
+// the regexes contains, so a level whose words are absent skips its regexes.
+var levelWords = []struct {
+	level   LogLevel
+	words   []string
+	regexes []*regexp.Regexp
+	phrases []string
+}{
+	{level: LogLevelPanic, words: []string{"panic", "emergency"}, regexes: mustCompileAll(`(?i)\b(panic|panicked|emergency)\b`)},
+	{level: LogLevelFatal, words: []string{"fatal", "crit"}, regexes: mustCompileAll(`(?i)\b(fatal|critical|crit)\b`)},
+	{
+		level:   LogLevelError,
+		words:   []string{"err", "fail", "exception", "traceback"},
+		regexes: mustCompileAll(`(?i)\b(error|err|fail|failed|exception|traceback)\b`, `\b`+exceptionName),
+		phrases: []string{"connection refused", "permission denied", "access denied", "out of memory", "segmentation fault"},
+	},
+	{
+		level:   LogLevelWarn,
+		words:   []string{"warn", "wrn"},
+		regexes: mustCompileAll(`(?i)\b(warn|warning|wrn)\b`),
+		phrases: []string{"deprecated", "timed out", "unable to", "could not"},
+	},
+	{level: LogLevelInfo, words: []string{"inf", "notice", "log"}, regexes: mustCompileAll(`(?i)\b(info|inf|notice|log)\b`)},
+	{level: LogLevelDebug, words: []string{"debug", "dbg"}, regexes: mustCompileAll(`(?i)\b(debug|dbg)\b`)},
+	{level: LogLevelTrace, words: []string{"trace", "trc"}, regexes: mustCompileAll(`(?i)\b(trace|trc)\b`)},
 }
+
+func mustCompileAll(patterns ...string) []*regexp.Regexp {
+	regexes := make([]*regexp.Regexp, len(patterns))
+	for i, pattern := range patterns {
+		regexes[i] = regexp.MustCompile(pattern)
+	}
+	return regexes
+}
+
+// notALevelRegex matches level keywords used in a way that says nothing about
+// severity ("0 failed", "err=nil", "error handler"). They are dropped before
+// the keyword fallback runs.
+var notALevelRegex = regexp.MustCompile(`(?i)\b(?:no|0|zero|without)\s+(?:errors?|failures?|fail|failed|exceptions?|warnings?)\b` +
+	`|\b(?:err|error)"?\s*[=:]\s*(?:nil|null|none|false|<nil>|""|'')` +
+	`|\berror[ _-](?:handl\w+|pages?|report\w*|track\w*|rates?|counts?|boundar\w+)` +
+	`|\bstack (?:back)?trace\b`)
+
+// notALevelHints are the substrings notALevelRegex needs, as levelKeywords is
+// for the level regexes. Its "error <noun>" branch is checked by noun instead,
+// since nearly every ERROR line contains "error ".
+var notALevelHints = []string{
+	"no ", "0 ", "zero ", "without ", "nil", "null", "none", "false", `""`, "''", "stack ",
+}
+
+var notALevelErrorNouns = []string{"handl", "page", "report", "track", "rate", "count", "boundar"}
 
 // Common timestamp formats found in Docker logs
 var timestampFormats = []string{
@@ -77,40 +129,162 @@ const (
 var tzOffsetNoColon = regexp.MustCompile(`([+-]\d{2})(\d{2})$`)
 var ansiRegex = regexp.MustCompile(`\x1b\[[0-9;]*m`)
 var structuredFieldRegex = regexp.MustCompile(`^([A-Za-z_][A-Za-z0-9_.-]*)\s*[:=]\s*(.+)$`)
+
+// Continuation heuristics: a raw line indented after the engine timestamp
+// (Raw is "<RFC3339Nano> <line>" because logs are always requested with
+// timestamps; without one, the line itself starts the raw), a message the app
+// stamped itself ("2026-09-14 12:53:29.888 | WARN", "[2026-09-14 12:53:30]
+// INFO").
+// isIndentedRaw matches `^(?:\d{4}-\d{2}-\d{2}T\S+ )?[ \t]` by hand, since it
+// runs on every grouped line.
+func isIndentedRaw(raw string) bool {
+	if len(raw) > 11 && isDigits(raw[0:4]) && raw[4] == '-' && isDigits(raw[5:7]) &&
+		raw[7] == '-' && isDigits(raw[8:10]) && raw[10] == 'T' {
+		if i := strings.IndexAny(raw[11:], " \t\n\f\r"); i > 0 && raw[11+i] == ' ' && len(raw) > 12+i {
+			return raw[12+i] == ' ' || raw[12+i] == '\t'
+		}
+	}
+	return raw != "" && (raw[0] == ' ' || raw[0] == '\t')
+}
+
+func isDigits(s string) bool {
+	for i := range len(s) {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+var appStampedRegex = regexp.MustCompile(`^\W{0,2}\d{4}[-/]\d{2}[-/]\d{2}[T ]\d{2}:\d{2}:\d{2}`)
+
+// stackLineRegex matches an unindented line that can only belong to a trace.
+var stackLineRegex = regexp.MustCompile(`^(?:` +
+	`at |Caused by:|\.\.\. ` + // Java, JS
+	`|File |Traceback |During handling of the above exception|The above exception was the direct cause` + // Python
+	`|goroutine |created by |\[signal |\S+\(.*\)$` + // Go
+	`|Stack trace:|#\d+ ` + // PHP
+	`|stack backtrace:` + // Rust
+	`|/.*:)`) // file:line
+
+// "java.lang.IllegalStateException: boom", "ValueError: bad value".
+var exceptionHeaderRegex = regexp.MustCompile(`^(?:[\w$]+\.)*` + exceptionName)
+
+// Postgres follows an ERROR/LOG line with secondary lines for the same event.
+// It puts two spaces after the colon; a multi-line STATEMENT ends at the colon.
+// The group is the backend PID of the default "%m [%p] " line prefix.
+var postgresDetailRegex = regexp.MustCompile(`(?:^|\[(\d+)\] |[\]\s])(?:DETAIL|HINT|QUERY|CONTEXT|LOCATION|STATEMENT|BACKTRACE):(?:  |$)`)
+
+// The regex is unanchored and runs on every grouped line, so lines without a
+// keyword are ruled out with substring checks first.
+var postgresDetailKeywords = []string{"DETAIL:", "HINT:", "QUERY:", "CONTEXT:", "LOCATION:", "STATEMENT:", "BACKTRACE:"}
+
+func mayBePostgresDetail(message string) bool {
+	for _, keyword := range postgresDetailKeywords {
+		if strings.Contains(message, keyword) {
+			return true
+		}
+	}
+	return false
+}
+
+// How far an unstamped spill-over line may trail a stamped entry and still fold into it.
+const continuationWindow = 2 * time.Second
+
 var otelSeverityNumberRegex = regexp.MustCompile(`(?i)(?:^|[\s,{([])severity_?number\s*[:=]\s*"?([0-9]{1,3})"?`)
 var keyedLevelRegex = regexp.MustCompile(`(?i)(?:^|[\s,{([])(?:level|lvl|level_?name|severity|severity_?text|log[._-]?level)\s*[:=]\s*"?([A-Za-z]+|[0-9]{1,3})"?`)
 var prefixedLevelRegex = regexp.MustCompile(`(?i)^(?:\[|\(|<)?(trace|trc|debug|dbg|dbug|verbose|info|inf|information|notice|warn|warning|wrn|error|err|fatal|critical|crit|panic|emergency|emerg)(?:\]|\)|>|:|\s+-|\s+--|\s+)`)
-var glogPrefixRegex = regexp.MustCompile(`^([IWEF])\d{4}\s`)
 
-// levelCheckOrder ranks levels most-severe first, so a message mentioning
-// several level keywords is classified by the worst one.
-var levelCheckOrder = []LogLevel{
-	LogLevelPanic,
-	LogLevelFatal,
-	LogLevelError,
-	LogLevelWarn,
-	LogLevelInfo,
-	LogLevelDebug,
-	LogLevelTrace,
+// markerFormats are line formats that spell the level as a single character:
+// glog ("E0914 12:00:00 ...") and Redis, after its own timestamp
+// ("1:M 04 Sep 2026 00:14:53.950 * Background saving terminated with success").
+var markerFormats = []struct {
+	regex  *regexp.Regexp
+	levels map[string]LogLevel
+}{
+	{regexp.MustCompile(`^([IWEF])\d{4}\s`), map[string]LogLevel{"I": LogLevelInfo, "W": LogLevelWarn, "E": LogLevelError, "F": LogLevelFatal}},
+	{regexp.MustCompile(`^\d+:[XCSM] \d{2} \w{3} \d{4} \d{2}:\d{2}:\d{2}\.\d{3} ([.\-*#]) `), map[string]LogLevel{".": LogLevelDebug, "-": LogLevelDebug, "*": LogLevelInfo, "#": LogLevelWarn}},
+}
+
+// levelKeywords and levelKeyNames are the substrings levelWords and the keyed
+// level regexes need. A message without them cannot match, so they are skipped.
+var levelKeywords = []string{
+	"trace", "trc", "debug", "dbg", "dbug", "verbose", "inf", "notice", "log",
+	"warn", "wrn", "err", "fail", "exception", "fatal", "crit", "panic", "emerg",
+	"refused", "denied", "out of memory", "segmentation", "deprecated", "timed out", "unable to", "could not",
+}
+
+var levelKeyNames = []string{"level", "lvl", "severity"}
+
+func containsAny(s string, subs []string) bool {
+	for _, sub := range subs {
+		if strings.Contains(s, sub) {
+			return true
+		}
+	}
+	return false
 }
 
 // DetectLogLevel analyzes a log message to determine its severity level
 func DetectLogLevel(message string) LogLevel {
-	if level, ok := ExtractExplicitLogLevel(message); ok {
+	message = strings.TrimSpace(message)
+	lower := strings.ToLower(message)
+	if level, ok := extractExplicitLogLevel(message, lower); ok {
 		return level
 	}
 
-	for _, level := range levelCheckOrder {
-		if LogLevelRegexes[level].MatchString(message) {
-			return level
+	if level, ok := accessLogLevel(message); ok {
+		return level
+	}
+
+	if !containsAny(lower, levelKeywords) {
+		return LogLevelUnknown
+	}
+	if containsAny(lower, notALevelHints) ||
+		(strings.Contains(lower, "error") && containsAny(lower, notALevelErrorNouns)) {
+		message = notALevelRegex.ReplaceAllString(message, "")
+		lower = strings.ToLower(message)
+	}
+	for _, words := range levelWords {
+		for _, regex := range words.regexes {
+			if containsAny(lower, words.words) && regex.MatchString(message) {
+				return words.level
+			}
+		}
+		if containsAny(lower, words.phrases) {
+			return words.level
 		}
 	}
 
 	return LogLevelUnknown
 }
 
-func ExtractExplicitLogLevel(message string) (LogLevel, bool) {
-	message = strings.TrimSpace(message)
+// accessLogLevel reads the severity of a common-log (`"GET / HTTP/1.1" 500`)
+// or Gin (`[GIN] ... | 500 |`) line from its status code, so a URL such as
+// /api/errors cannot decide it. A 2xx/3xx line is deliberately UNKNOWN.
+func accessLogLevel(message string) (LogLevel, bool) {
+	var status string
+	if i := strings.Index(message, `HTTP/`); i >= 0 {
+		_, status, _ = strings.Cut(message[i:], `" `)
+	} else if strings.HasPrefix(message, "[GIN]") {
+		_, status, _ = strings.Cut(message, "| ")
+	} else {
+		return LogLevelUnknown, false
+	}
+	status, _, _ = strings.Cut(status, " ")
+	code, err := strconv.Atoi(status)
+	switch {
+	case err != nil || code < 100 || code > 599:
+		return LogLevelUnknown, false
+	case code >= 500:
+		return LogLevelError, true
+	case code >= 400:
+		return LogLevelWarn, true
+	}
+	return LogLevelUnknown, true
+}
+
+func extractExplicitLogLevel(message, lower string) (LogLevel, bool) {
 	if message == "" {
 		return LogLevelUnknown, false
 	}
@@ -119,34 +293,35 @@ func ExtractExplicitLogLevel(message string) (LogLevel, bool) {
 		return level, true
 	}
 
-	if matches := otelSeverityNumberRegex.FindStringSubmatch(message); len(matches) == 2 {
-		if level, ok := normalizeOtelSeverityNumber(matches[1]); ok {
-			return level, true
+	if containsAny(lower, levelKeyNames) {
+		// The OTel regex needs severity_number or severitynumber.
+		if strings.Contains(lower, "severity") {
+			if matches := otelSeverityNumberRegex.FindStringSubmatch(message); len(matches) == 2 {
+				if level, ok := normalizeOtelSeverityNumber(matches[1]); ok {
+					return level, true
+				}
+			}
+		}
+
+		if matches := keyedLevelRegex.FindStringSubmatch(message); len(matches) == 2 {
+			if level, ok := normalizeLogLevel(matches[1]); ok {
+				return level, true
+			}
 		}
 	}
 
-	if matches := keyedLevelRegex.FindStringSubmatch(message); len(matches) == 2 {
-		if level, ok := normalizeLogLevel(matches[1]); ok {
-			return level, true
+	// Every prefix the regex accepts starts with a bracket or a level word.
+	if strings.IndexByte("[(<tdviwnefcp", lower[0]) >= 0 && containsAny(lower, levelKeywords) {
+		if matches := prefixedLevelRegex.FindStringSubmatch(message); len(matches) == 2 {
+			if level, ok := normalizeLogLevel(matches[1]); ok {
+				return level, true
+			}
 		}
 	}
 
-	if matches := prefixedLevelRegex.FindStringSubmatch(message); len(matches) == 2 {
-		if level, ok := normalizeLogLevel(matches[1]); ok {
-			return level, true
-		}
-	}
-
-	if matches := glogPrefixRegex.FindStringSubmatch(message); len(matches) == 2 {
-		switch matches[1] {
-		case "I":
-			return LogLevelInfo, true
-		case "W":
-			return LogLevelWarn, true
-		case "E":
-			return LogLevelError, true
-		case "F":
-			return LogLevelFatal, true
+	for _, format := range markerFormats {
+		if matches := format.regex.FindStringSubmatch(message); len(matches) == 2 {
+			return format.levels[matches[1]], true
 		}
 	}
 
@@ -281,6 +456,19 @@ func ParseTimestamp(logLine string) (time.Time, string) {
 	const maxPrefix = 96
 	searchLimit := min(len(line), maxPrefix)
 
+	// Fast path: the engine (logs are always requested with timestamps) and most
+	// loggers put the stamp first, so the leading token nearly always is it. A
+	// token that parses on its own is a complete space-free layout, and no
+	// layout begins with one of those, so it is also the longest parseable
+	// prefix: the scan below would return the same thing after failing
+	// time.Parse a hundred times, and each failure allocates a ParseError, which
+	// made this the process's dominant allocation.
+	if space := strings.IndexByte(line, ' '); space > 0 && space <= searchLimit {
+		if ts, ok := tryParseTimestampCandidate(line[:space]); ok {
+			return ts, strings.TrimLeft(strings.TrimSpace(line[space:]), ")]}> \t")
+		}
+	}
+
 	// The timestamp is the longest leading prefix that parses, so scan from the
 	// longest candidate down and stop at the first hit: the result is identical
 	// to keeping the last hit of an ascending scan, but a line whose prefix is a
@@ -299,7 +487,17 @@ func ParseTimestamp(logLine string) (time.Time, string) {
 
 // CleanMessage removes common log formatting artifacts
 func CleanMessage(message string) string {
-	return strings.TrimSpace(ansiRegex.ReplaceAllString(message, ""))
+	// A terminal shows only what follows the last carriage return; progress
+	// bars (tqdm, pip, npm) rewrite their line that way.
+	message = strings.TrimRight(message, "\r")
+	if i := strings.LastIndexByte(message, '\r'); i >= 0 {
+		message = message[i+1:]
+	}
+	// ReplaceAllString copies the message even when nothing matches.
+	if strings.Contains(message, "\x1b[") {
+		message = ansiRegex.ReplaceAllString(message, "")
+	}
+	return strings.TrimSpace(message)
 }
 
 // ParseLogLine parses a Docker log line into a structured LogEntry
@@ -325,7 +523,7 @@ func GroupRelatedLogEntries(entries []LogEntry) []LogEntry {
 
 	for _, entry := range entries {
 		if len(grouped) > 0 && IsContinuationLogEntry(entry, grouped[len(grouped)-1]) {
-			appendContinuationLine(&grouped[len(grouped)-1], entry)
+			AppendContinuationLine(&grouped[len(grouped)-1], entry)
 			continue
 		}
 
@@ -335,13 +533,50 @@ func GroupRelatedLogEntries(entries []LogEntry) []LogEntry {
 	return grouped
 }
 
+// IsContinuationLogEntry reports whether entry is a physical line of the same
+// logical event as previous. The rules run in this order, and the order is
+// load-bearing:
+//
+//  1. Blank or indented lines (stack frames, YAML/JSON dumps) always fold,
+//     whatever level keywords they contain.
+//  2. Postgres DETAIL/HINT/STATEMENT lines fold regardless of their own
+//     level: "DETAIL:  Failed process was running" classifies as ERROR. One
+//     from another backend PID never folds.
+//  3. After a WARN+ entry, stack-shaped lines fold regardless of their own
+//     level: "Caused by: ... failed" classifies as ERROR and must still fold.
+//  4. Everything below applies to UNKNOWN lines only, so "ERROR: x" never
+//     folds into the entry before it.
+//  5. A "key: value" line folds (structured fields printed one per line).
+//  6. An unstamped line right behind an app-stamped one is spill-over from
+//     that event (progress bar, access log, bare print).
 func IsContinuationLogEntry(entry LogEntry, previous LogEntry) bool {
-	if entry.Level != LogLevelUnknown {
+	message := strings.TrimSpace(entry.Message)
+	if message == "" || isIndentedRaw(entry.Raw) {
+		return true
+	}
+	if strings.TrimSpace(previous.Message) == "" {
 		return false
 	}
 
-	message := strings.TrimSpace(entry.Message)
-	if message == "" || strings.TrimSpace(previous.Message) == "" {
+	if mayBePostgresDetail(message) {
+		if matches := postgresDetailRegex.FindStringSubmatch(message); matches != nil {
+			// Backends interleave: only fold into a line from the same PID.
+			return matches[1] == "" || strings.Contains(previous.Message, "["+matches[1]+"] ")
+		}
+	}
+
+	if isProblemLevel(previous.Level) {
+		if stackLineRegex.MatchString(message) {
+			return true
+		}
+		// An exception line closes a Python traceback and opens a Java one, but
+		// behind another exception line it is a new event.
+		if exceptionHeaderRegex.MatchString(message) && !exceptionHeaderRegex.MatchString(previous.Message) {
+			return true
+		}
+	}
+
+	if entry.Level != LogLevelUnknown {
 		return false
 	}
 
@@ -349,10 +584,14 @@ func IsContinuationLogEntry(entry LogEntry, previous LogEntry) bool {
 		return true
 	}
 
-	return isStackTraceContinuation(message) && isProblemLevel(previous.Level)
+	return appStampedRegex.MatchString(previous.Message) &&
+		!appStampedRegex.MatchString(message) &&
+		!entry.Timestamp.IsZero() && !previous.Timestamp.IsZero() &&
+		entry.Timestamp.Sub(previous.Timestamp) <= continuationWindow
 }
 
-func appendContinuationLine(entry *LogEntry, continuation LogEntry) {
+// AppendContinuationLine folds continuation into entry.
+func AppendContinuationLine(entry *LogEntry, continuation LogEntry) {
 	message := strings.TrimSpace(continuation.Message)
 	if message != "" {
 		if entry.Message == "" {
@@ -398,25 +637,6 @@ func isProblemLevel(level LogLevel) bool {
 	}
 }
 
-func isStackTraceContinuation(message string) bool {
-	stackPrefixes := []string{
-		"at ",
-		"File ",
-		"Traceback ",
-		"Caused by:",
-		"... ",
-		"goroutine ",
-	}
-
-	for _, prefix := range stackPrefixes {
-		if strings.HasPrefix(message, prefix) {
-			return true
-		}
-	}
-
-	return strings.HasPrefix(message, "/") && strings.Contains(message, ":")
-}
-
 func tryParseTimestampCandidate(candidate string) (time.Time, bool) {
 	sanitized := strings.TrimSpace(candidate)
 	if sanitized == "" {
@@ -431,6 +651,11 @@ func tryParseTimestampCandidate(candidate string) (time.Time, bool) {
 	// A candidate outside the layout length bounds cannot match any format, so
 	// skip the time.Parse attempts entirely and keep the prefix scan cheap.
 	if n := len(sanitized); n < minTimestampLen || n > maxTimestampLen {
+		return time.Time{}, false
+	}
+	// Every layout starts with a digit or a weekday name; anything else cannot
+	// parse, and a failed time.Parse is not free.
+	if c := sanitized[0]; (c < '0' || c > '9') && !startsWithWeekday(sanitized) {
 		return time.Time{}, false
 	}
 
@@ -452,6 +677,15 @@ func tryParseTimestampCandidate(candidate string) (time.Time, bool) {
 	}
 
 	return time.Time{}, false
+}
+
+func startsWithWeekday(value string) bool {
+	for _, day := range []string{"Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"} {
+		if strings.HasPrefix(value, day) {
+			return true
+		}
+	}
+	return false
 }
 
 func normalizeFractionSeparator(value string) string {

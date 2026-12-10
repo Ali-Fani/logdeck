@@ -42,8 +42,8 @@ func newHistoryTestRouterWithAuth(t *testing.T, store *logstore.Store, authSvc *
 
 	manager := config.NewManager()
 	registry := services.NewRegistry(nil, nil, authSvc, manager.Config())
-	engine := alerts.NewEngine(registry, manager, nil)
-	return NewRouter(registry, manager, engine, store, "test")
+	engine := alerts.NewEngine(registry, manager, nil, nil)
+	return NewRouter(registry, manager, engine, store, nil, nil, nil, "test")
 }
 
 // newHistoryStore opens a real store over a temp database and returns it with
@@ -51,6 +51,14 @@ func newHistoryTestRouterWithAuth(t *testing.T, store *logstore.Store, authSvc *
 // through a second connection to the same database — the schema is the store's
 // own, created by Open.
 func newHistoryStore(t *testing.T) (*logstore.Store, func(host, containerID, name string, ts time.Time, message string)) {
+	t.Helper()
+	store, seed, _ := newHistoryStoreDB(t)
+	return store, seed
+}
+
+// newHistoryStoreDB also hands back the seed connection, for tests that need
+// to touch rows the seed function does not (removal stamps, for instance).
+func newHistoryStoreDB(t *testing.T) (*logstore.Store, func(host, containerID, name string, ts time.Time, message string), *sql.DB) {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "logs.db")
 	store, err := logstore.Open(path, func() config.ResolvedLogStoreConfig {
@@ -97,7 +105,7 @@ func newHistoryStore(t *testing.T) (*logstore.Store, func(host, containerID, nam
 		}
 	}
 
-	return store, seed
+	return store, seed, db
 }
 
 func doHistoryRequest(t *testing.T, router http.Handler, path string) *httptest.ResponseRecorder {
@@ -252,6 +260,88 @@ func TestHistoryContainers(t *testing.T) {
 	})
 }
 
+func TestHistoryContainersPaging(t *testing.T) {
+	store, seed, db := newHistoryStoreDB(t)
+	seed("local", "a1", "api", historyBase, "hello")
+	seed("local", "b1", "billing", historyBase, "hello")
+	seed("local", "c1", "cache", historyBase, "hello")
+	seed("remote", "d1", "api-worker", historyBase, "hello")
+	if _, err := db.Exec("UPDATE containers SET stored_bytes = 900 WHERE name = 'billing'"); err != nil {
+		t.Fatalf("set stored bytes: %v", err)
+	}
+	if _, err := db.Exec("UPDATE containers SET removed_ms = 1 WHERE name = 'cache'"); err != nil {
+		t.Fatalf("mark removed: %v", err)
+	}
+	router := newHistoryTestRouter(t, store)
+
+	type page struct {
+		Containers   []logstore.StoredContainer `json:"containers"`
+		Total        int                        `json:"total"`
+		StoredCount  int                        `json:"storedCount"`
+		RemovedCount int                        `json:"removedCount"`
+	}
+	get := func(t *testing.T, path string) page {
+		t.Helper()
+		w := doHistoryRequest(t, router, path)
+		if w.Code != http.StatusOK {
+			t.Fatalf("expected 200, got %d: %s", w.Code, w.Body.String())
+		}
+		var body page
+		if err := json.Unmarshal(w.Body.Bytes(), &body); err != nil {
+			t.Fatalf("parse response: %v", err)
+		}
+		return body
+	}
+	names := func(p page) string {
+		out := []string{}
+		for _, c := range p.Containers {
+			out = append(out, c.Name)
+		}
+		return strings.Join(out, ",")
+	}
+
+	t.Run("search matches name or host, total counts matches", func(t *testing.T) {
+		body := get(t, "/api/v1/history/containers?search=API")
+		if names(body) != "api,api-worker" || body.Total != 2 || body.StoredCount != 4 || body.RemovedCount != 1 {
+			t.Fatalf("unexpected page: %s total=%d stored=%d removed=%d", names(body), body.Total, body.StoredCount, body.RemovedCount)
+		}
+		if body := get(t, "/api/v1/history/containers?search=remote"); names(body) != "api-worker" {
+			t.Fatalf("host search: got %s", names(body))
+		}
+	})
+
+	t.Run("limit and offset slice the sorted list", func(t *testing.T) {
+		body := get(t, "/api/v1/history/containers?limit=2&offset=1")
+		if names(body) != "billing,cache" || body.Total != 4 {
+			t.Fatalf("unexpected page: %s total=%d", names(body), body.Total)
+		}
+		if body := get(t, "/api/v1/history/containers?limit=2&offset=10"); len(body.Containers) != 0 || body.Total != 4 {
+			t.Fatalf("offset past the end: %s total=%d", names(body), body.Total)
+		}
+	})
+
+	t.Run("sort by size puts the biggest first", func(t *testing.T) {
+		body := get(t, "/api/v1/history/containers?sort=size&limit=1")
+		if names(body) != "billing" {
+			t.Fatalf("expected billing first, got %s", names(body))
+		}
+	})
+
+	for _, path := range []string{
+		"/api/v1/history/containers?sort=age",
+		"/api/v1/history/containers?limit=-1",
+		"/api/v1/history/containers?limit=lots",
+		"/api/v1/history/containers?limit=501",
+		"/api/v1/history/containers?offset=-5",
+	} {
+		t.Run("rejects "+path, func(t *testing.T) {
+			if w := doHistoryRequest(t, router, path); w.Code != http.StatusBadRequest {
+				t.Fatalf("expected 400, got %d: %s", w.Code, w.Body.String())
+			}
+		})
+	}
+}
+
 func TestHistoryLogsValidation(t *testing.T) {
 	store, seed := newHistoryStore(t)
 	seed("local", "abc123", "web", historyBase, "hello")
@@ -261,8 +351,6 @@ func TestHistoryLogsValidation(t *testing.T) {
 		name string
 		path string
 	}{
-		{"missing container", "/api/v1/history/logs"},
-		{"blank container", "/api/v1/history/logs?container=%20"},
 		{"unknown level", "/api/v1/history/logs?container=web&levels=ERROR,BOGUS"},
 		{"invalid regex", "/api/v1/history/logs?container=web&search=%5B&regex=true"},
 		{"non-integer limit", "/api/v1/history/logs?container=web&limit=lots"},
@@ -270,6 +358,7 @@ func TestHistoryLogsValidation(t *testing.T) {
 		{"invalid since", "/api/v1/history/logs?container=web&since=yesterday"},
 		{"invalid until", "/api/v1/history/logs?container=web&until=yesterday"},
 		{"invalid regex flag", "/api/v1/history/logs?container=web&regex=maybe"},
+		{"invalid field filter", "/api/v1/history/logs?container=web&where=level"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			w := doHistoryRequest(t, router, tt.path)
@@ -301,6 +390,8 @@ func TestHistoryLogsQuery(t *testing.T) {
 	seed("local", "abc123", "web", historyBase, "starting up")
 	seed("local", "abc123", "web", historyBase.Add(time.Second), "ERROR database is down")
 	seed("local", "abc123", "web", historyBase.Add(2*time.Second), "recovered")
+	seed("local", "api123", "api", historyBase, `{"level":"error","user":{"id":7}}`)
+	seed("local", "api123", "api", historyBase.Add(time.Second), `{"level":"error","user":{"id":42}}`)
 	seed("local", "xyz789", "db", historyBase, "db line")
 	router := newHistoryTestRouter(t, store)
 
@@ -347,6 +438,13 @@ func TestHistoryLogsQuery(t *testing.T) {
 		}
 	})
 
+	t.Run("field filter", func(t *testing.T) {
+		body := historyLogs(t, router, "/api/v1/history/logs?container=api&where=level%3Derror&where=user.id%3D42")
+		if len(body.Logs) != 1 || body.Logs[0].Message != `{"level":"error","user":{"id":42}}` {
+			t.Fatalf("expected the matching JSON line, got %+v", body.Logs)
+		}
+	})
+
 	t.Run("since and until", func(t *testing.T) {
 		path := fmt.Sprintf("/api/v1/history/logs?container=web&since=%s&until=%s",
 			historyBase.Add(time.Second).Format(time.RFC3339),
@@ -375,6 +473,35 @@ func TestHistoryLogsQuery(t *testing.T) {
 			t.Fatalf("expected no cursor at end of history, got %q", second.NextCursor)
 		}
 	})
+}
+
+func TestHistoryLogsAcrossContainers(t *testing.T) {
+	store, seed, db := newHistoryStoreDB(t)
+	seed("local", "abc123", "web", historyBase, "ERROR connection refused")
+	seed("local", "xyz789", "db", historyBase.Add(time.Second), "ready")
+	seed("remote", "def456", "cache", historyBase.Add(2*time.Second), "ERROR connection refused")
+	if _, err := db.Exec("UPDATE containers SET compose_project = 'shop' WHERE name IN ('web', 'db')"); err != nil {
+		t.Fatal(err)
+	}
+	router := newHistoryTestRouter(t, store)
+
+	body := historyLogs(t, router, "/api/v1/history/logs?search=refused")
+	if len(body.Logs) != 2 || body.Logs[0].ContainerName != "web" || body.Logs[1].Host != "remote" {
+		t.Fatalf("expected both containers' matches, oldest first, got %+v", body.Logs)
+	}
+	body = historyLogs(t, router, "/api/v1/history/logs?project=shop")
+	if len(body.Logs) != 2 || body.Logs[1].ContainerName != "db" {
+		t.Fatalf("expected the shop stack's two lines, got %+v", body.Logs)
+	}
+
+	w := doHistoryRequest(t, router, "/api/v1/history/logs?search=%5B&regex=true")
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for an invalid pattern, got %d", w.Code)
+	}
+	w = doHistoryRequest(t, newHistoryTestRouter(t, nil), "/api/v1/history/logs")
+	if w.Code != http.StatusServiceUnavailable {
+		t.Fatalf("expected 503 with persistence disabled, got %d", w.Code)
+	}
 }
 
 func TestHistoryRequiresAuth(t *testing.T) {
@@ -498,6 +625,71 @@ func TestDeleteHistoryContainer(t *testing.T) {
 	})
 }
 
+func TestDeleteHistoryRemoved(t *testing.T) {
+	store, seed, db := newHistoryStoreDB(t)
+	seed("local", "abc123", "gone", historyBase, "old line")
+	seed("local", "xyz789", "web", historyBase, "live line")
+	if _, err := db.Exec("UPDATE containers SET removed_ms = ? WHERE container_id = 'abc123'",
+		historyBase.UnixMilli()); err != nil {
+		t.Fatalf("mark removed: %v", err)
+	}
+	router := newHistoryTestRouter(t, store)
+
+	w := doHistoryDelete(t, router, "/api/v1/history/removed", "")
+	if w.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d: %s", w.Code, w.Body.String())
+	}
+	var body struct {
+		ContainersDeleted int   `json:"containersDeleted"`
+		LinesDeleted      int64 `json:"linesDeleted"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &body); err != nil {
+		t.Fatalf("parse response: %v", err)
+	}
+	if body.ContainersDeleted != 1 || body.LinesDeleted != 1 {
+		t.Fatalf("deleted %d containers / %d lines, want 1 / 1", body.ContainersDeleted, body.LinesDeleted)
+	}
+	if logs := historyLogs(t, router, "/api/v1/history/logs?container=web"); logs.Count != 1 {
+		t.Fatalf("expected the live container to keep its line, got %d", logs.Count)
+	}
+
+	// Disabled persistence answers 503 like the per-container purge.
+	if w := doHistoryDelete(t, newHistoryTestRouter(t, nil), "/api/v1/history/removed", ""); w.Code != http.StatusServiceUnavailable {
+		t.Fatalf("expected 503 with persistence off, got %d", w.Code)
+	}
+}
+
+func TestDeleteHistoryAll(t *testing.T) {
+	store, seed := newHistoryStore(t)
+	seed("local", "abc123", "web", historyBase, "one")
+	seed("local", "def456", "web", historyBase.Add(time.Second), "two")
+	seed("remote", "xyz789", "db", historyBase, "three")
+	router := newHistoryTestRouter(t, store)
+
+	w := doHistoryDelete(t, router, "/api/v1/history/containers", "")
+	if w.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d: %s", w.Code, w.Body.String())
+	}
+	var body struct {
+		ContainersDeleted int   `json:"containersDeleted"`
+		LinesDeleted      int64 `json:"linesDeleted"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &body); err != nil {
+		t.Fatalf("parse response: %v", err)
+	}
+	if body.ContainersDeleted != 2 || body.LinesDeleted != 3 {
+		t.Fatalf("deleted %d containers / %d lines, want 2 / 3", body.ContainersDeleted, body.LinesDeleted)
+	}
+	list := doHistoryRequest(t, router, "/api/v1/history/containers")
+	if !strings.Contains(list.Body.String(), `"containers":[]`) {
+		t.Fatalf("expected an empty store, got %s", list.Body.String())
+	}
+
+	if w := doHistoryDelete(t, newHistoryTestRouter(t, nil), "/api/v1/history/containers", ""); w.Code != http.StatusServiceUnavailable {
+		t.Fatalf("expected 503 with persistence off, got %d", w.Code)
+	}
+}
+
 func TestDeleteHistoryContainerRequiresAuth(t *testing.T) {
 	store, seed := newHistoryStore(t)
 	seed("local", "abc123", "web", historyBase, "hello")
@@ -549,6 +741,9 @@ func TestDeleteHistoryContainerDeniesReadScope(t *testing.T) {
 	if w.Code != http.StatusForbidden {
 		t.Fatalf("expected 403 purging with a read token, got %d: %s", w.Code, w.Body.String())
 	}
+	if w := doHistoryDelete(t, router, "/api/v1/history/containers", readToken.Token); w.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 purging everything with a read token, got %d: %s", w.Code, w.Body.String())
+	}
 
 	// A JWT session and an admin token are unaffected.
 	if w := doHistoryDelete(t, router, "/api/v1/history/containers/web?host=local", jwt); w.Code != http.StatusOK {
@@ -574,7 +769,7 @@ func TestDeleteHistoryContainerReadOnlyMode(t *testing.T) {
 
 	manager := config.NewManager()
 	registry := services.NewRegistry(nil, nil, nil, manager.Config())
-	router := NewRouter(registry, manager, alerts.NewEngine(registry, manager, nil), store, "test")
+	router := NewRouter(registry, manager, alerts.NewEngine(registry, manager, nil, nil), store, nil, nil, nil, "test")
 
 	w := doHistoryDelete(t, router, "/api/v1/history/containers/web?host=local", "")
 	if w.Code != http.StatusForbidden {

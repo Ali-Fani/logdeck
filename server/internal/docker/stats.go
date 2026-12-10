@@ -9,6 +9,7 @@ import (
 
 	"github.com/AmoabaKelvin/logdeck/internal/models"
 	"github.com/docker/docker/api/types/container"
+	"github.com/docker/docker/client"
 )
 
 const statsCacheTTL = 3 * time.Second
@@ -196,23 +197,47 @@ func (c *MultiHostClient) GetBulkContainerStats(ctx context.Context, containers 
 }
 
 func (c *MultiHostClient) GetAllRunningContainerStats(ctx context.Context) ([]models.ContainerStats, error) {
-	var runningContainers []ContainerIdentifier
-
-	for hostName, apiClient := range c.clients {
-		containers, err := apiClient.ContainerList(ctx, container.ListOptions{All: false})
+	// An unreachable host must not fail the whole call, so host errors are
+	// dropped.
+	byHost, _ := eachHost(ctx, c, func(ctx context.Context, name string, cl *client.Client) ([]models.ContainerStats, error) {
+		containers, err := cl.ContainerList(ctx, container.ListOptions{All: false})
 		if err != nil {
-			continue // an unreachable host must not fail the whole call
+			return nil, err
 		}
-
+		ids := make([]ContainerIdentifier, 0, len(containers))
 		for _, ctr := range containers {
-			runningContainers = append(runningContainers, ContainerIdentifier{
-				ID:   ctr.ID,
-				Host: hostName,
-			})
+			ids = append(ids, ContainerIdentifier{ID: ctr.ID, Host: name})
 		}
-	}
+		return c.GetBulkContainerStats(ctx, ids), nil
+	})
 
-	return c.GetBulkContainerStats(ctx, runningContainers), nil
+	var results []models.ContainerStats
+	for _, stats := range byHost {
+		results = append(results, stats...)
+	}
+	return results, nil
+}
+
+// RunningContainers lists the running containers of every host include
+// accepts; the hosts it rejects are not contacted and come back empty. A host
+// whose listing failed is absent from the result.
+func (c *MultiHostClient) RunningContainers(ctx context.Context, include func(host string) bool) map[string][]models.ContainerInfo {
+	byHost, _ := eachHost(ctx, c, func(ctx context.Context, name string, cl *client.Client) ([]models.ContainerInfo, error) {
+		if !include(name) {
+			return nil, nil
+		}
+		containers, err := cl.ContainerList(ctx, container.ListOptions{All: false})
+		if err != nil {
+			return nil, err
+		}
+		labelPodStacks(ctx, cl, containers)
+		infos := make([]models.ContainerInfo, 0, len(containers))
+		for _, ctr := range containers {
+			infos = append(infos, models.ContainerInfo{ID: ctr.ID, Names: ctr.Names, Labels: ctr.Labels, Host: name})
+		}
+		return infos, nil
+	})
+	return byHost
 }
 
 func calculateCPUPercent(stats *container.StatsResponse) float64 {

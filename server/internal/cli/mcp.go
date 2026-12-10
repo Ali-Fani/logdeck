@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/AmoabaKelvin/logdeck/internal/coolify"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/spf13/cobra"
 )
@@ -100,6 +101,7 @@ func registerMCPTools(s *mcp.Server, a *app) []string {
 		Tail      int    `json:"tail,omitempty" jsonschema:"lines from the end of the logs (default 100, max 500)"`
 		Level     string `json:"level,omitempty" jsonschema:"filter by level: TRACE, DEBUG, INFO, WARN, ERROR, FATAL, PANIC"`
 		Search    string `json:"search,omitempty" jsonschema:"filter by regular expression"`
+		Where     string `json:"where,omitempty" jsonschema:"filter JSON or logfmt lines by field: space-separated key=value or key!=value terms that must all match; nested keys as a.b; double-quote values with spaces"`
 		Since     string `json:"since,omitempty" jsonschema:"only logs after this time (RFC3339 or relative: 30s, 15m, 2h, 1d)"`
 		Until     string `json:"until,omitempty" jsonschema:"only logs before this time (RFC3339 or relative)"`
 	}
@@ -110,6 +112,9 @@ func registerMCPTools(s *mcp.Server, a *app) []string {
 			return nil, nil, err
 		}
 		f := logFlags{tail: clampTail(in.Tail), level: in.Level, search: in.Search, since: in.Since, until: in.Until}
+		if in.Where != "" {
+			f.where = []string{in.Where}
+		}
 		query, err := f.query(time.Now())
 		if err != nil {
 			return nil, nil, err
@@ -127,14 +132,18 @@ func registerMCPTools(s *mcp.Server, a *app) []string {
 	register(tool)
 
 	type searchLogsInput struct {
-		Search string `json:"search" jsonschema:"regular expression to search for across containers"`
+		Search string `json:"search,omitempty" jsonschema:"regular expression to search for across containers"`
+		Where  string `json:"where,omitempty" jsonschema:"filter JSON or logfmt lines by field: space-separated key=value or key!=value terms that must all match; nested keys as a.b; double-quote values with spaces"`
 		Host   string `json:"host,omitempty" jsonschema:"only search containers on this host"`
 		Level  string `json:"level,omitempty" jsonschema:"filter by level: TRACE, DEBUG, INFO, WARN, ERROR, FATAL, PANIC"`
 		Since  string `json:"since,omitempty" jsonschema:"only logs after this time (RFC3339 or relative; default 15m)"`
 		Tail   int    `json:"tail,omitempty" jsonschema:"lines scanned per container (default 100, max 500)"`
 	}
-	tool = &mcp.Tool{Name: "search_logs", Description: "Search recent logs of every running container, merged by timestamp.", Annotations: readOnlyAnnot()}
+	tool = &mcp.Tool{Name: "search_logs", Description: "Search recent logs of every running container, merged by timestamp. sources reports each container as ok, no_matches, removed or failed; incomplete is true when any container could not be searched.", Annotations: readOnlyAnnot()}
 	mcp.AddTool(s, tool, func(ctx context.Context, _ *mcp.CallToolRequest, in searchLogsInput) (*mcp.CallToolResult, any, error) {
+		if in.Search == "" && in.Where == "" {
+			return nil, nil, fmt.Errorf("specify search, where, or both")
+		}
 		if _, err := regexp.Compile(in.Search); err != nil {
 			return nil, nil, fmt.Errorf("invalid regex %q: %v", in.Search, err)
 		}
@@ -164,7 +173,12 @@ func registerMCPTools(s *mcp.Server, a *app) []string {
 			return mcpJSON(map[string]any{"logs": []logEntry{}, "count": 0})
 		}
 		query := url.Values{}
-		query.Set("search", in.Search)
+		if in.Search != "" {
+			query.Set("search", in.Search)
+		}
+		if in.Where != "" {
+			query.Set("where", in.Where)
+		}
 		query.Set("tail", strconv.Itoa(clampTail(in.Tail)))
 		if sinceValue != "" {
 			query.Set("since", sinceValue)
@@ -172,14 +186,16 @@ func registerMCPTools(s *mcp.Server, a *app) []string {
 		if in.Level != "" {
 			query.Set("level", strings.ToUpper(in.Level))
 		}
-		logs, err := a.aggregatedLogs(ctx, buildTargets(running), query)
+		logs, sources, err := a.aggregatedLogs(ctx, buildTargets(running), query)
 		if err != nil {
 			return nil, nil, err
 		}
 		if logs == nil {
 			logs = []logEntry{}
 		}
-		return mcpJSON(map[string]any{"logs": logs, "count": len(logs)})
+		// Sources say which containers were searched; incomplete means some
+		// could not be read, so an empty result is not "no matches".
+		return mcpJSON(map[string]any{"logs": logs, "count": len(logs), "sources": sources, "incomplete": len(missingSources(sources)) > 0})
 	})
 	register(tool)
 
@@ -280,28 +296,38 @@ func registerMCPTools(s *mcp.Server, a *app) []string {
 	registerListTool(s, a, register, "list_networks", "List networks across all hosts.", "/networks", "networks")
 
 	type historySearchInput struct {
-		Container string `json:"container" jsonschema:"logical container name"`
+		Container string `json:"container,omitempty" jsonschema:"logical container name; omit to search every container"`
 		Host      string `json:"host,omitempty" jsonschema:"host name"`
+		Project   string `json:"project,omitempty" jsonschema:"Compose project name"`
 		Search    string `json:"search,omitempty" jsonschema:"text or regex to match"`
 		Regex     bool   `json:"regex,omitempty" jsonschema:"treat search as a regular expression"`
+		Where     string `json:"where,omitempty" jsonschema:"filter JSON or logfmt lines by field: space-separated key=value or key!=value terms that must all match; nested keys as a.b; double-quote values with spaces"`
 		Levels    string `json:"levels,omitempty" jsonschema:"comma-separated levels (e.g. ERROR,WARN)"`
 		Since     string `json:"since,omitempty" jsonschema:"only logs after this time (RFC3339 or relative)"`
 		Until     string `json:"until,omitempty" jsonschema:"only logs before this time (RFC3339 or relative)"`
 		Limit     int    `json:"limit,omitempty" jsonschema:"max lines per page (default 100, max 500)"`
 		Cursor    string `json:"cursor,omitempty" jsonschema:"nextCursor from a previous page to fetch older lines"`
 	}
-	tool = &mcp.Tool{Name: "history_search", Description: "Search persisted (stored) logs for a container. Pages backwards; follow nextCursor for older lines.", Annotations: readOnlyAnnot()}
+	tool = &mcp.Tool{Name: "history_search", Description: "Search persisted (stored) logs of one container, a Compose project, or every container. Pages backwards; follow nextCursor for older lines. A page can hold fewer lines than asked, even none, when its scan budget ran out: scannedTo says how far back it searched.", Annotations: readOnlyAnnot()}
 	mcp.AddTool(s, tool, func(ctx context.Context, _ *mcp.CallToolRequest, in historySearchInput) (*mcp.CallToolResult, any, error) {
 		query := url.Values{}
-		query.Set("container", in.Container)
+		if in.Container != "" {
+			query.Set("container", in.Container)
+		}
 		if in.Host != "" {
 			query.Set("host", in.Host)
+		}
+		if in.Project != "" {
+			query.Set("project", in.Project)
 		}
 		if in.Search != "" {
 			query.Set("search", in.Search)
 		}
 		if in.Regex {
 			query.Set("regex", "true")
+		}
+		if in.Where != "" {
+			query.Set("where", in.Where)
 		}
 		if in.Levels != "" {
 			query.Set("levels", strings.ToUpper(in.Levels))
@@ -342,10 +368,29 @@ func registerMCPTools(s *mcp.Server, a *app) []string {
 	})
 	register(tool)
 
-	tool = &mcp.Tool{Name: "history_containers", Description: "List every logical container that has stored logs.", Annotations: readOnlyAnnot()}
-	mcp.AddTool(s, tool, func(ctx context.Context, _ *mcp.CallToolRequest, _ struct{}) (*mcp.CallToolResult, any, error) {
+	type historyContainersInput struct {
+		Search string `json:"search,omitempty" jsonschema:"filter by name, host, or compose project (case-insensitive substring)"`
+		Sort   string `json:"sort,omitempty" jsonschema:"name (default) or size (biggest first)"`
+		Limit  int    `json:"limit,omitempty" jsonschema:"containers per page (max 500); omit for all"`
+		Offset int    `json:"offset,omitempty" jsonschema:"containers to skip"`
+	}
+	tool = &mcp.Tool{Name: "history_containers", Description: "List logical containers that have stored logs. total counts the matches.", Annotations: readOnlyAnnot()}
+	mcp.AddTool(s, tool, func(ctx context.Context, _ *mcp.CallToolRequest, in historyContainersInput) (*mcp.CallToolResult, any, error) {
+		query := url.Values{}
+		if in.Search != "" {
+			query.Set("search", in.Search)
+		}
+		if in.Sort != "" {
+			query.Set("sort", in.Sort)
+		}
+		if in.Limit > 0 {
+			query.Set("limit", strconv.Itoa(in.Limit))
+		}
+		if in.Offset > 0 {
+			query.Set("offset", strconv.Itoa(in.Offset))
+		}
 		var resp map[string]any
-		if err := a.client.get(ctx, "/history/containers", nil, &resp); err != nil {
+		if err := a.client.get(ctx, "/history/containers", query, &resp); err != nil {
 			return nil, nil, err
 		}
 		return mcpJSON(resp)
@@ -366,8 +411,9 @@ func registerMCPTools(s *mcp.Server, a *app) []string {
 }
 
 // registerEnvTools registers container environment-variable access. The server
-// denies /env to read-scoped tokens because the values are secrets, and a write
-// recreates the container, so set_env is marked destructive.
+// denies /env to read-scoped tokens because the values are secrets. Direct
+// edits recreate containers, so set_env is marked destructive. Coolify edits
+// save configuration without deploying.
 func registerEnvTools(s *mcp.Server, a *app, register func(*mcp.Tool)) {
 	tool := &mcp.Tool{Name: "get_env", Description: "Read a container's environment variables. These commonly hold secrets.", Annotations: readOnlyAnnot()}
 	mcp.AddTool(s, tool, func(ctx context.Context, _ *mcp.CallToolRequest, in containerRef) (*mcp.CallToolResult, any, error) {
@@ -375,9 +421,7 @@ func registerEnvTools(s *mcp.Server, a *app, register func(*mcp.Tool)) {
 		if err != nil {
 			return nil, nil, err
 		}
-		var resp struct {
-			Env map[string]string `json:"env"`
-		}
+		var resp envResponse
 		if err := a.client.get(ctx, "/containers/"+container.ID+"/env", url.Values{"host": {container.Host}}, &resp); err != nil {
 			return nil, nil, err
 		}
@@ -386,21 +430,26 @@ func registerEnvTools(s *mcp.Server, a *app, register func(*mcp.Tool)) {
 	register(tool)
 
 	type setEnvInput struct {
-		Container string            `json:"container" jsonschema:"container name or ID"`
-		Host      string            `json:"host,omitempty" jsonschema:"host name (disambiguates duplicate names)"`
-		Env       map[string]string `json:"env" jsonschema:"the complete variable map to apply; it replaces the container's existing environment, so read it with get_env first"`
+		Container string              `json:"container" jsonschema:"container name or ID"`
+		Host      string              `json:"host,omitempty" jsonschema:"host name (disambiguates duplicate names)"`
+		Env       map[string]string   `json:"env,omitempty" jsonschema:"complete replacement environment for containers with source docker only"`
+		Changes   []coolify.EnvChange `json:"changes,omitempty" jsonschema:"explicit Coolify edits from get_env records; use uuid and key for existing rows, expected_value from the loaded value (null if unknown), value to replace, remove to delete, is_preview for scope; omit uuid for new variables"`
 	}
-	tool = &mcp.Tool{Name: "set_env", Description: "Replace a container's environment variables. The container is recreated to apply them, so it restarts and gets a new ID.", Annotations: destructiveAnnot()}
+	tool = &mcp.Tool{Name: "set_env", Description: "Edit environment variables. Read get_env first. For source docker send env to recreate the container. For source coolify send explicit changes to save configuration without deploying; apply it through Coolify. For source dokploy, confirm the mapping and edit in the LogDeck UI; set_env does not support Dokploy.", Annotations: destructiveAnnot()}
 	mcp.AddTool(s, tool, func(ctx context.Context, _ *mcp.CallToolRequest, in setEnvInput) (*mcp.CallToolResult, any, error) {
-		if len(in.Env) == 0 {
-			return nil, nil, fmt.Errorf("env is required and must be the complete variable map")
+		if (in.Env == nil) == (in.Changes == nil) {
+			return nil, nil, fmt.Errorf("provide env for Docker or changes for Coolify")
 		}
 		container, err := a.resolve(ctx, in.Container, in.Host)
 		if err != nil {
 			return nil, nil, err
 		}
+		payload := map[string]any{"env": in.Env}
+		if in.Changes != nil {
+			payload = map[string]any{"changes": in.Changes}
+		}
 		var resp map[string]any
-		if err := a.client.put(ctx, "/containers/"+container.ID+"/env", url.Values{"host": {container.Host}}, map[string]any{"env": in.Env}, &resp); err != nil {
+		if err := a.client.put(ctx, "/containers/"+container.ID+"/env", url.Values{"host": {container.Host}}, payload, &resp); err != nil {
 			return nil, nil, err
 		}
 		return mcpJSON(resp)
@@ -431,8 +480,9 @@ func registerSettingsTools(s *mcp.Server, a *app, register func(*mcp.Tool)) {
 		Enabled        *bool `json:"enabled,omitempty" jsonschema:"turn log persistence on or off"`
 		PerContainerMB *int  `json:"perContainerMB,omitempty" jsonschema:"per-container retention cap in MB"`
 		TotalMB        *int  `json:"totalMB,omitempty" jsonschema:"total retention cap in MB across all containers"`
+		RemovedDays    *int  `json:"removedDays,omitempty" jsonschema:"days a removed container's logs are kept; 0 keeps them until a cap evicts them"`
 	}
-	tool = &mcp.Tool{Name: "set_log_storage", Description: "Update log persistence: enable or disable it, or change the retention caps. Omitted fields are left unchanged. Lowering a cap makes the next sweep evict stored logs.", Annotations: destructiveAnnot()}
+	tool = &mcp.Tool{Name: "set_log_storage", Description: "Update log persistence: enable or disable it, change the retention caps, or how long removed containers' logs are kept. Omitted fields are left unchanged. Lowering a cap makes the next sweep evict stored logs.", Annotations: destructiveAnnot()}
 	mcp.AddTool(s, tool, func(ctx context.Context, _ *mcp.CallToolRequest, in logStorageInput) (*mcp.CallToolResult, any, error) {
 		body := map[string]any{}
 		if in.Enabled != nil {
@@ -444,8 +494,11 @@ func registerSettingsTools(s *mcp.Server, a *app, register func(*mcp.Tool)) {
 		if in.TotalMB != nil {
 			body["totalMB"] = *in.TotalMB
 		}
+		if in.RemovedDays != nil {
+			body["removedDays"] = *in.RemovedDays
+		}
 		if len(body) == 0 {
-			return nil, nil, fmt.Errorf("set at least one of enabled, perContainerMB, or totalMB")
+			return nil, nil, fmt.Errorf("set at least one of enabled, perContainerMB, totalMB, or removedDays")
 		}
 		return putJSON(ctx, a, "/settings/log-storage", body)
 	})
@@ -456,11 +509,15 @@ func registerSettingsTools(s *mcp.Server, a *app, register func(*mcp.Tool)) {
 		Host string `json:"host" jsonschema:"engine address, e.g. unix:///var/run/docker.sock or ssh://user@box"`
 	}
 	type dockerHostsInput struct {
-		Hosts []dockerHost `json:"hosts" jsonschema:"the complete host list; it replaces the configured hosts, so read get_settings first. Hosts pinned by environment variables are rejected"`
+		Hosts    []dockerHost `json:"hosts" jsonschema:"the complete host list; it replaces the configured hosts, so read get_settings first. Hosts pinned by environment variables are rejected"`
+		Revision string       `json:"revision" jsonschema:"dockerHosts.revision from get_settings; the write is rejected if the hosts changed since that read"`
 	}
-	tool = &mcp.Tool{Name: "set_docker_hosts", Description: "Replace the configured Docker/Podman hosts. This is the whole list, not a merge.", Annotations: destructiveAnnot()}
+	tool = &mcp.Tool{Name: "set_docker_hosts", Description: "Replace the configured Docker/Podman hosts. This is the whole list, not a merge. Requires the revision from get_settings so a concurrent edit is not overwritten.", Annotations: destructiveAnnot()}
 	mcp.AddTool(s, tool, func(ctx context.Context, _ *mcp.CallToolRequest, in dockerHostsInput) (*mcp.CallToolResult, any, error) {
-		return putJSON(ctx, a, "/settings/docker-hosts", map[string]any{"hosts": in.Hosts})
+		if in.Revision == "" {
+			return nil, nil, fmt.Errorf("revision is required; call get_settings first")
+		}
+		return putJSON(ctx, a, "/settings/docker-hosts", map[string]any{"hosts": in.Hosts, "revision": in.Revision})
 	})
 	register(tool)
 
@@ -470,20 +527,24 @@ func registerSettingsTools(s *mcp.Server, a *app, register func(*mcp.Tool)) {
 		APIToken string `json:"apiToken" jsonschema:"Coolify API token"`
 	}
 	type coolifyHostsInput struct {
-		Hosts []coolifyHost `json:"hosts" jsonschema:"the complete Coolify host list; it replaces the configured entries"`
+		Hosts    []coolifyHost `json:"hosts" jsonschema:"the complete Coolify host list; it replaces the configured entries"`
+		Revision string        `json:"revision" jsonschema:"coolifyHosts.revision from get_settings; the write is rejected if the hosts changed since that read"`
 	}
-	tool = &mcp.Tool{Name: "set_coolify_hosts", Description: "Replace the Coolify host configuration. This is the whole list, not a merge.", Annotations: destructiveAnnot()}
+	tool = &mcp.Tool{Name: "set_coolify_hosts", Description: "Replace the Coolify host configuration. This is the whole list, not a merge. Requires the revision from get_settings so a concurrent edit is not overwritten.", Annotations: destructiveAnnot()}
 	mcp.AddTool(s, tool, func(ctx context.Context, _ *mcp.CallToolRequest, in coolifyHostsInput) (*mcp.CallToolResult, any, error) {
-		return putJSON(ctx, a, "/settings/coolify-hosts", map[string]any{"hosts": in.Hosts})
+		if in.Revision == "" {
+			return nil, nil, fmt.Errorf("revision is required; call get_settings first")
+		}
+		return putJSON(ctx, a, "/settings/coolify-hosts", map[string]any{"hosts": in.Hosts, "revision": in.Revision})
 	})
 	register(tool)
 
 	type authInput struct {
 		Enabled       bool   `json:"enabled" jsonschema:"false disables login for the whole server"`
-		AdminUsername string `json:"adminUsername" jsonschema:"admin username"`
-		NewPassword   string `json:"newPassword,omitempty" jsonschema:"set a new admin password; omit to keep the current one"`
+		AdminUsername string `json:"adminUsername,omitempty" jsonschema:"with newPassword, a user to make an admin with that password, created if needed"`
+		NewPassword   string `json:"newPassword,omitempty" jsonschema:"the admin's password, at least 8 characters; omit to keep the current users as they are"`
 	}
-	tool = &mcp.Tool{Name: "set_auth", Description: "Change LogDeck's authentication: enable or disable login, set the admin username, or set a new password. Disabling it leaves the server open to anyone who can reach it.", Annotations: destructiveAnnot()}
+	tool = &mcp.Tool{Name: "set_auth", Description: "Enable or disable LogDeck's login. Enabling it the first time needs adminUsername and newPassword for the first admin. Disabling it leaves the server open to anyone who can reach it.", Annotations: destructiveAnnot()}
 	mcp.AddTool(s, tool, func(ctx context.Context, _ *mcp.CallToolRequest, in authInput) (*mcp.CallToolResult, any, error) {
 		body := map[string]any{"enabled": in.Enabled, "adminUsername": in.AdminUsername}
 		if in.NewPassword != "" {
@@ -614,10 +675,11 @@ func registerListTool(s *mcp.Server, a *app, register func(*mcp.Tool), name, des
 
 // execResult is the structured result of a run_command call.
 type execResult struct {
-	Command  string `json:"command"`
-	ExitCode int    `json:"exitCode"`
-	Stdout   string `json:"stdout"`
-	Stderr   string `json:"stderr"`
+	Command   string `json:"command"`
+	ExitCode  int    `json:"exitCode"`
+	Stdout    string `json:"stdout"`
+	Stderr    string `json:"stderr"`
+	Truncated bool   `json:"truncated,omitempty"`
 }
 
 func registerRunCommand(s *mcp.Server, a *app, register func(*mcp.Tool)) {
@@ -636,15 +698,19 @@ func registerRunCommand(s *mcp.Server, a *app, register func(*mcp.Tool)) {
 			return nil, nil, err
 		}
 		var resp struct {
-			Stdout   string `json:"stdout"`
-			Stderr   string `json:"stderr"`
-			ExitCode int    `json:"exitCode"`
+			Stdout    string `json:"stdout"`
+			Stderr    string `json:"stderr"`
+			ExitCode  int    `json:"exitCode"`
+			Truncated bool   `json:"truncated"`
 		}
 		body := map[string]string{"command": in.Command}
+		// Outlasts the server's 60s limit on the command.
+		ctx, cancel := context.WithTimeout(ctx, 75*time.Second)
+		defer cancel()
 		if err := a.client.post(ctx, "/containers/"+container.ID+"/exec/run", url.Values{"host": {container.Host}}, body, &resp); err != nil {
 			return nil, nil, err
 		}
-		return mcpJSON(execResult{Command: in.Command, ExitCode: resp.ExitCode, Stdout: resp.Stdout, Stderr: resp.Stderr})
+		return mcpJSON(execResult{Command: in.Command, ExitCode: resp.ExitCode, Stdout: resp.Stdout, Stderr: resp.Stderr, Truncated: resp.Truncated})
 	})
 	register(tool)
 }
@@ -658,9 +724,13 @@ func mcpJSON(v any) (*mcp.CallToolResult, any, error) {
 	return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: string(data)}}}, nil, nil
 }
 
-func readOnlyAnnot() *mcp.ToolAnnotations    { return &mcp.ToolAnnotations{ReadOnlyHint: true} }
-func lifecycleAnnot() *mcp.ToolAnnotations   { return &mcp.ToolAnnotations{DestructiveHint: boolPtr(false)} }
-func destructiveAnnot() *mcp.ToolAnnotations { return &mcp.ToolAnnotations{DestructiveHint: boolPtr(true)} }
+func readOnlyAnnot() *mcp.ToolAnnotations { return &mcp.ToolAnnotations{ReadOnlyHint: true} }
+func lifecycleAnnot() *mcp.ToolAnnotations {
+	return &mcp.ToolAnnotations{DestructiveHint: boolPtr(false)}
+}
+func destructiveAnnot() *mcp.ToolAnnotations {
+	return &mcp.ToolAnnotations{DestructiveHint: boolPtr(true)}
+}
 
 func boolPtr(b bool) *bool { return &b }
 

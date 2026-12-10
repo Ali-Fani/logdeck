@@ -1,16 +1,21 @@
 package config
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 )
 
 // FileConfig represents the JSON config file structure.
 type FileConfig struct {
+	DokployHosts []DokployHostConfig `json:"dokployHosts,omitempty"`
 	DockerHosts  []DockerHost        `json:"dockerHosts,omitempty"`
 	CoolifyHosts []CoolifyHostConfig `json:"coolifyHosts,omitempty"`
 	ReadOnly     *bool               `json:"readOnly,omitempty"`
@@ -18,6 +23,8 @@ type FileConfig struct {
 	APITokens    []APIToken          `json:"apiTokens,omitempty"`
 	Alerts       *AlertsConfig       `json:"alerts,omitempty"`
 	LogStore     *LogStoreConfig     `json:"logStore,omitempty"`
+	Backup       *BackupConfig       `json:"backup,omitempty"`
+	Redaction    *RedactionConfig    `json:"redaction,omitempty"`
 }
 
 // APIToken represents a stored API access token. Only the SHA256 hash of the
@@ -34,11 +41,15 @@ type APIToken struct {
 
 // FileAuthConfig represents auth settings in the config file.
 type FileAuthConfig struct {
-	Enabled           bool   `json:"enabled"`
-	JWTSecret         string `json:"jwtSecret,omitempty"`
-	AdminUsername     string `json:"adminUsername,omitempty"`
-	AdminPasswordHash string `json:"adminPasswordHash,omitempty"`
-	AdminPasswordSalt string `json:"adminPasswordSalt,omitempty"`
+	Enabled   bool   `json:"enabled"`
+	JWTSecret string `json:"jwtSecret,omitempty"`
+	// The single admin older versions read. Migrated into Users once, then
+	// kept as a copy of the first admin user so a rollback still needs login.
+	AdminUsername     string      `json:"adminUsername,omitempty"`
+	AdminPasswordHash string      `json:"adminPasswordHash,omitempty"`
+	AdminPasswordSalt string      `json:"adminPasswordSalt,omitempty"`
+	Users             []User      `json:"users,omitempty"`
+	OIDC              *OIDCConfig `json:"oidc,omitempty"`
 }
 
 // Source indicates where a config value came from.
@@ -54,6 +65,7 @@ const (
 // EnvSnapshot captures which env vars are set at startup.
 type EnvSnapshot struct {
 	DockerHostsSet bool
+	DokploySet     bool
 	CoolifySet     bool
 	ReadOnlySet    bool
 	AuthSet        bool
@@ -65,6 +77,7 @@ type Manager struct {
 	filePath    string
 	envSnapshot EnvSnapshot
 	envConfig   *Config // config derived purely from env vars
+	envOIDC     *OIDCConfig
 	fileConfig  FileConfig
 	merged      *Config
 	sources     ConfigSources
@@ -74,21 +87,30 @@ type Manager struct {
 
 // ConfigSources tracks the source of each config category.
 type ConfigSources struct {
+	DokployHosts Source `json:"dokployHosts"`
 	DockerHosts  Source `json:"dockerHosts"`
 	CoolifyHosts Source `json:"coolifyHosts"`
 	ReadOnly     Source `json:"readOnly"`
 	Auth         Source `json:"auth"`
+	OIDC         Source `json:"oidc"`
+}
+
+// FilePath returns the config file path: CONFIG_PATH, or /data/config.json.
+// Everything else LogDeck keeps on disk lives in the same directory.
+func FilePath() string {
+	if p := os.Getenv("CONFIG_PATH"); p != "" {
+		return p
+	}
+	return "/data/config.json"
 }
 
 // NewManager creates a config manager that loads from env vars and an optional file.
 func NewManager() *Manager {
-	filePath := os.Getenv("CONFIG_PATH")
-	if filePath == "" {
-		filePath = "/data/config.json"
-	}
+	filePath := FilePath()
 
 	envSnapshot := EnvSnapshot{
 		DockerHostsSet: os.Getenv("DOCKER_HOSTS") != "",
+		DokploySet:     os.Getenv("DOKPLOY_CONFIGS") != "",
 		CoolifySet:     os.Getenv("COOLIFY_CONFIGS") != "",
 		ReadOnlySet:    os.Getenv("READONLY_MODE") != "",
 		AuthSet: os.Getenv("JWT_SECRET") != "" ||
@@ -100,8 +122,16 @@ func NewManager() *Manager {
 		filePath:    filePath,
 		envSnapshot: envSnapshot,
 		envConfig:   NewConfig(),
+		envOIDC:     oidcFromEnv(),
 	}
 	m.fileConfig = m.loadFile()
+	// Under env auth the file's old admin was ignored, and stays so: moving
+	// it into the users would let a replaced login sign in again.
+	if !envSnapshot.AuthSet && m.fileConfig.Auth != nil && migrateLegacyAdmin(m.fileConfig.Auth) {
+		if err := m.persist(); err != nil {
+			log.Printf("config: failed to persist admin user migration (will retry next start): %v", err)
+		}
+	}
 	// Fold a legacy single WebhookURL into a webhook channel once, transparently,
 	// so existing configs keep working with zero user action.
 	if m.fileConfig.Alerts != nil && migrateAlertChannels(m.fileConfig.Alerts) {
@@ -174,10 +204,41 @@ func (m *Manager) EnvCoolifyHostNames() map[string]bool {
 	return names
 }
 
+// EnvDokployHostNames returns the set of Dokploy host names defined via env vars.
+func (m *Manager) EnvDokployHostNames() map[string]bool {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	names := make(map[string]bool)
+	if m.envSnapshot.DokploySet {
+		for _, h := range m.envConfig.DokployHosts {
+			names[h.HostName] = true
+		}
+	}
+	return names
+}
+
+var ErrStaleRevision = errors.New("hosts changed since they were read; fetch settings again and retry")
+
+// HostsRevision is a content hash of a merged host list. Clients echo it back
+// on writes so a concurrent edit is rejected instead of silently overwritten.
+// Hashing the merged list lets the settings handler derive it from the same
+// Config it serves, so the list and revision in one response always agree.
+func HostsRevision[T any](hosts []T) string {
+	b, _ := json.Marshal(hosts)
+	sum := sha256.Sum256(b)
+	return hex.EncodeToString(sum[:8])
+}
+
 // UpdateDockerHosts updates the file-defined Docker hosts.
-// Rejects any host names that collide with env-defined hosts.
-func (m *Manager) UpdateDockerHosts(hosts []DockerHost) error {
+// Rejects any host names that collide with env-defined hosts, and a non-empty
+// ifRevision that no longer matches the stored list.
+func (m *Manager) UpdateDockerHosts(hosts []DockerHost, ifRevision string) error {
 	m.mu.Lock()
+
+	if ifRevision != "" && ifRevision != HostsRevision(m.merged.DockerHosts) {
+		m.mu.Unlock()
+		return ErrStaleRevision
+	}
 
 	if m.envSnapshot.DockerHostsSet {
 		envNames := make(map[string]bool)
@@ -205,8 +266,13 @@ func (m *Manager) UpdateDockerHosts(hosts []DockerHost) error {
 
 // UpdateCoolifyHosts updates the file-defined Coolify hosts.
 // Rejects any host names that collide with env-defined hosts.
-func (m *Manager) UpdateCoolifyHosts(hosts []CoolifyHostConfig) error {
+func (m *Manager) UpdateCoolifyHosts(hosts []CoolifyHostConfig, ifRevision string) error {
 	m.mu.Lock()
+
+	if ifRevision != "" && ifRevision != HostsRevision(m.merged.CoolifyHosts) {
+		m.mu.Unlock()
+		return ErrStaleRevision
+	}
 
 	if m.envSnapshot.CoolifySet {
 		envNames := make(map[string]bool)
@@ -225,6 +291,40 @@ func (m *Manager) UpdateCoolifyHosts(hosts []CoolifyHostConfig) error {
 	m.fileConfig.CoolifyHosts = hosts
 	if err := m.persist(); err != nil {
 		m.fileConfig.CoolifyHosts = oldCoolifyHosts
+		m.mu.Unlock()
+		return err
+	}
+	m.remerge() // unlocks m.mu before firing callbacks
+	return nil
+}
+
+// UpdateDokployHosts updates the file-defined Dokploy hosts.
+// Rejects any host names that collide with env-defined hosts.
+func (m *Manager) UpdateDokployHosts(hosts []DokployHostConfig, ifRevision string) error {
+	m.mu.Lock()
+
+	if ifRevision != "" && ifRevision != HostsRevision(m.merged.DokployHosts) {
+		m.mu.Unlock()
+		return ErrStaleRevision
+	}
+
+	if m.envSnapshot.DokploySet {
+		envNames := make(map[string]bool)
+		for _, h := range m.envConfig.DokployHosts {
+			envNames[h.HostName] = true
+		}
+		for _, h := range hosts {
+			if envNames[h.HostName] {
+				m.mu.Unlock()
+				return fmt.Errorf("dokploy host %q is defined via environment variable and cannot be managed from the UI", h.HostName)
+			}
+		}
+	}
+
+	oldDokployHosts := m.fileConfig.DokployHosts
+	m.fileConfig.DokployHosts = hosts
+	if err := m.persist(); err != nil {
+		m.fileConfig.DokployHosts = oldDokployHosts
 		m.mu.Unlock()
 		return err
 	}
@@ -262,18 +362,29 @@ func (m *Manager) UpdateAuth(mutate func(current *FileAuthConfig) (*FileAuthConf
 		m.mu.Unlock()
 		return fmt.Errorf("auth is configured via environment variables and cannot be changed from the UI")
 	}
+	return m.updateAuthLocked(mutate)
+}
 
+// updateAuthLocked is UpdateAuth without the env check. Callers must hold the
+// write lock, which it releases.
+func (m *Manager) updateAuthLocked(mutate func(current *FileAuthConfig) (*FileAuthConfig, error)) error {
 	oldAuth := m.fileConfig.Auth
 	// Clone to prevent mutate from modifying the live config in-place.
 	current := &FileAuthConfig{}
 	if oldAuth != nil {
 		*current = *oldAuth
+		current.Users = slices.Clone(oldAuth.Users)
 	}
 
 	updated, err := mutate(current)
 	if err != nil {
 		m.mu.Unlock()
 		return err
+	}
+	// Under env auth the file's admin fields are ignored by every version,
+	// so they are left as they are.
+	if updated != nil && !m.envSnapshot.AuthSet {
+		mirrorLegacyAdmin(updated)
 	}
 
 	m.fileConfig.Auth = updated
@@ -363,6 +474,29 @@ func (m *Manager) merge() (*Config, ConfigSources) {
 		sources.CoolifyHosts = SourceFile
 	}
 
+	// Dokploy hosts: same merge strategy.
+	envDokployNames := make(map[string]bool)
+	if m.envSnapshot.DokploySet {
+		for _, h := range m.envConfig.DokployHosts {
+			cfg.DokployHosts = append(cfg.DokployHosts, h)
+			envDokployNames[h.HostName] = true
+		}
+	}
+	for _, h := range m.fileConfig.DokployHosts {
+		if !envDokployNames[h.HostName] {
+			cfg.DokployHosts = append(cfg.DokployHosts, h)
+		}
+	}
+	if len(cfg.DokployHosts) == 0 {
+		sources.DokployHosts = SourceDefault
+	} else if m.envSnapshot.DokploySet && len(m.fileConfig.DokployHosts) > 0 {
+		sources.DokployHosts = SourceMixed
+	} else if m.envSnapshot.DokploySet {
+		sources.DokployHosts = SourceEnv
+	} else {
+		sources.DokployHosts = SourceFile
+	}
+
 	if m.envSnapshot.ReadOnlySet {
 		cfg.ReadOnly = m.envConfig.ReadOnly
 		sources.ReadOnly = SourceEnv
@@ -381,6 +515,13 @@ func (m *Manager) merge() (*Config, ConfigSources) {
 		sources.Auth = SourceFile
 	} else {
 		sources.Auth = SourceDefault
+	}
+	if m.envOIDC != nil {
+		sources.OIDC = SourceEnv
+	} else if m.fileConfig.Auth != nil && m.fileConfig.Auth.OIDC != nil {
+		sources.OIDC = SourceFile
+	} else {
+		sources.OIDC = SourceDefault
 	}
 
 	return cfg, sources

@@ -1,4 +1,4 @@
-import { CalendarDaysIcon } from "lucide-react";
+import { CalendarIcon } from "@/components/ui/icons";
 
 import { Button } from "@/components/ui/button";
 import {
@@ -27,7 +27,7 @@ export function CalendarToggle() {
 				<TooltipTrigger asChild>
 					<DropdownMenuTrigger asChild>
 						<Button variant="ghost" size="sm" className="h-9 w-9 p-0">
-							<CalendarDaysIcon className="size-4" />
+							<CalendarIcon className="size-4" />
 							<span className="sr-only">Toggle calendar</span>
 						</Button>
 					</DropdownMenuTrigger>
@@ -37,6 +37,7 @@ export function CalendarToggle() {
 			<DropdownMenuContent align="end">
 				<DropdownMenuRadioGroup
 					value={calendar}
+					// SAFETY: the radio items below only emit "gregorian" or "jalali".
 					onValueChange={(value) => setCalendar(value as CalendarPreference)}
 				>
 					<DropdownMenuRadioItem value="gregorian">

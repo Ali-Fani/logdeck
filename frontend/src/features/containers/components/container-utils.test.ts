@@ -4,10 +4,16 @@ import type { StoredContainer } from "../api/get-history";
 import type { ContainerInfo } from "../types";
 import {
 	countContainerStates,
+	findContainerByIdentifier,
 	getComposeProject,
+	getDeploymentOwner,
+	getSystemdUnit,
+	resolvePublishedHost,
 	selectStackMembers,
+	parseDurationSeconds,
 	selectVisibleContainers,
-	sortStoredContainersBySize,
+	sortContainers,
+	splitContainerStatus,
 	synthesizeRemovedContainers,
 } from "./container-utils";
 
@@ -99,6 +105,60 @@ describe("synthesizeRemovedContainers", () => {
 			"io.podman.compose.project": "demostack",
 		});
 		expect(getComposeProject(row.labels)).toBe("demostack");
+	});
+});
+
+describe("getSystemdUnit", () => {
+	it("reads the Quadlet unit", () => {
+		expect(getSystemdUnit({ PODMAN_SYSTEMD_UNIT: "web.service" })).toBe(
+			"web.service",
+		);
+	});
+
+	it("ignores the unit podman-compose stamps on every container", () => {
+		expect(
+			getSystemdUnit({ PODMAN_SYSTEMD_UNIT: "podman-compose@demo.service" }),
+		).toBeUndefined();
+	});
+});
+
+describe("getComposeProject", () => {
+	it("reads the stack label set for Podman pods and Quadlet stacks", () => {
+		expect(getComposeProject({ "io.logdeck.stack": "shop" })).toBe("shop");
+	});
+
+	it("prefers the compose project over the stack label", () => {
+		expect(
+			getComposeProject({
+				"com.docker.compose.project": "demo",
+				"io.logdeck.stack": "shop",
+			}),
+		).toBe("demo");
+	});
+});
+
+describe("getDeploymentOwner", () => {
+	it("names the platform over the Compose project it deploys with", () => {
+		expect(
+			getDeploymentOwner({
+				labels: {
+					"coolify.managed": "true",
+					"com.docker.compose.project": "uuid",
+				},
+			})?.name,
+		).toBe("Coolify");
+		expect(
+			getDeploymentOwner({
+				platform: "dokploy",
+				labels: { "com.docker.compose.project": "web" },
+			})?.name,
+		).toBe("Dokploy");
+	});
+
+	it("leaves Podman pods and hand-set stacks standalone", () => {
+		expect(
+			getDeploymentOwner({ labels: { "io.logdeck.stack": "shop" } }),
+		).toBeUndefined();
 	});
 });
 
@@ -209,29 +269,155 @@ describe("selectStackMembers", () => {
 	});
 });
 
-describe("sortStoredContainersBySize", () => {
-	it("orders stored containers by size descending", () => {
-		const sorted = sortStoredContainersBySize([
-			stored({ name: "small", storedBytes: 10 }),
-			stored({ name: "large", storedBytes: 900 }),
-			stored({ name: "medium", storedBytes: 100 }),
-		]);
+describe("splitContainerStatus", () => {
+	const make = (state: string, status: string) => live({ state, status });
 
-		expect(sorted.map((entry) => entry.name)).toEqual([
-			"large",
-			"medium",
-			"small",
+	// Every string here came off a real daemon while reviewing the dashboard.
+	it.each([
+		["running", "Up 47 hours", "Running", "47 hours", null],
+		["running", "Up 3 minutes (healthy)", "Running", "3 minutes", null],
+		[
+			"running",
+			"Up 3 minutes (health: starting)",
+			"Running",
+			"3 minutes",
+			null,
+		],
+		["paused", "Up 22 seconds (Paused)", "Paused", "22 seconds", null],
+		["exited", "Exited (0) 6 hours ago", "Exited (0)", "6 hours", 0],
+		["exited", "Exited (137) 3 minutes ago", "Exited (137)", "3 minutes", 137],
+		["exited", "Exited (1) 2 days ago", "Exited (1)", "2 days", 1],
+		[
+			"restarting",
+			"Restarting (1) 24 seconds ago",
+			"Restarting (1)",
+			"24 seconds",
+			1,
+		],
+	])("splits %s %j", (state, status, label, duration, exitCode) => {
+		expect(splitContainerStatus(make(state, status))).toEqual({
+			label,
+			duration,
+			exitCode,
+		});
+	});
+
+	it("falls back to the state when there is no duration", () => {
+		expect(splitContainerStatus(make("removed", ""))).toEqual({
+			label: "Removed",
+			duration: null,
+			exitCode: null,
+		});
+		expect(splitContainerStatus(make("created", "Created"))).toEqual({
+			label: "Created",
+			duration: null,
+			exitCode: null,
+		});
+	});
+});
+
+describe("resolvePublishedHost", () => {
+	it("treats a local socket as the host the browser already reached", () => {
+		expect(resolvePublishedHost("unix:///var/run/docker.sock", "box")).toBe(
+			"box",
+		);
+		expect(resolvePublishedHost(undefined, "box")).toBe("box");
+	});
+
+	it("reads the machine out of remote addresses", () => {
+		expect(resolvePublishedHost("ssh://deploy@example.com:22", "box")).toBe(
+			"example.com",
+		);
+		expect(resolvePublishedHost("tcp://10.0.0.4:2375", "box")).toBe("10.0.0.4");
+		expect(resolvePublishedHost("tcp://[::1]:2375", "box")).toBe("[::1]");
+	});
+
+	it("gives up rather than guess on an address it cannot read", () => {
+		expect(resolvePublishedHost("weird://thing", "box")).toBeNull();
+	});
+});
+
+describe("findContainerByIdentifier", () => {
+	const onLocal = live({ id: "aaa111", names: ["/traefik"], host: "local" });
+	const onRemote = live({ id: "bbb222", names: ["/traefik"], host: "remote" });
+
+	it("uses the host to tell apart containers that share a name", () => {
+		const both = [onLocal, onRemote];
+		expect(findContainerByIdentifier(both, "traefik", "remote")).toBe(onRemote);
+		expect(findContainerByIdentifier(both, "traefik")).toBe(onLocal);
+		expect(findContainerByIdentifier(both, "traefik", "gone")).toBeUndefined();
+	});
+
+	it("still resolves old links that carry an ID", () => {
+		expect(findContainerByIdentifier([onLocal, onRemote], "bbb2")).toBe(
+			onRemote,
+		);
+	});
+});
+
+describe("sortContainers", () => {
+	const api = live({ id: "a", names: ["/api"], created: 3, host: "beta" });
+	const web = live({ id: "b", names: ["/Web"], created: 1, host: "alpha" });
+	const db = live({
+		id: "c",
+		names: ["/db"],
+		created: 2,
+		state: "exited",
+		status: "Exited (0) 3 days ago",
+	});
+	const names = (items: ContainerInfo[]) => items.map((c) => c.names[0]);
+
+	it("sorts text keys without regard to case", () => {
+		expect(names(sortContainers([web, db, api], "name", "asc", {}))).toEqual([
+			"/api",
+			"/db",
+			"/Web",
+		]);
+		expect(names(sortContainers([api, web], "host", "asc", {}))).toEqual([
+			"/Web",
+			"/api",
 		]);
 	});
 
-	it("breaks size ties by name and leaves the input untouched", () => {
-		const input = [
-			stored({ name: "b", storedBytes: 5 }),
-			stored({ name: "a", storedBytes: 5 }),
-		];
-		const sorted = sortStoredContainersBySize(input);
+	it("sorts by usage and sinks rows without stats in both directions", () => {
+		const stats = {
+			a: {
+				id: "a",
+				host: "",
+				cpu_percent: 5,
+				memory_percent: 0,
+				memory_used: 10,
+				memory_limit: 0,
+			},
+			b: {
+				id: "b",
+				host: "",
+				cpu_percent: 50,
+				memory_percent: 0,
+				memory_used: 1,
+				memory_limit: 0,
+			},
+		};
+		expect(names(sortContainers([db, api, web], "cpu", "desc", stats))).toEqual(
+			["/Web", "/api", "/db"],
+		);
+		expect(names(sortContainers([db, api, web], "cpu", "asc", stats))).toEqual([
+			"/api",
+			"/Web",
+			"/db",
+		]);
+		expect(
+			names(sortContainers([db, api, web], "memory", "desc", stats)),
+		).toEqual(["/api", "/Web", "/db"]);
+	});
 
-		expect(sorted.map((entry) => entry.name)).toEqual(["a", "b"]);
-		expect(input.map((entry) => entry.name)).toEqual(["b", "a"]);
+	it("sorts uptime by Docker's humanised duration", () => {
+		expect(parseDurationSeconds("About an hour")).toBe(3600);
+		expect(parseDurationSeconds("47 hours")).toBe(47 * 3600);
+		expect(parseDurationSeconds(null)).toBeUndefined();
+		expect(names(sortContainers([api, db], "uptime", "desc", {}))).toEqual([
+			"/db",
+			"/api",
+		]);
 	});
 });

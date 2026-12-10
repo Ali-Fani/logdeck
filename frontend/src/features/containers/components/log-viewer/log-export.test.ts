@@ -1,6 +1,18 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import {
+	afterEach,
+	beforeEach,
+	describe,
+	expect,
+	it,
+	type Mock,
+	vi,
+} from "vitest";
 
-import type { LogEntry } from "@/features/containers/api/get-container-logs-parsed";
+import type { LogSource } from "@/features/containers/api/get-aggregated-logs";
+import {
+	getContainerLogsParsed,
+	type LogEntry,
+} from "@/features/containers/api/get-container-logs-parsed";
 
 import { downloadLogs, formatLogEntryLine } from "./log-export";
 
@@ -32,8 +44,16 @@ describe("formatLogEntryLine", () => {
 		expect(formatLogEntryLine(entry)).toBe("[] [DEBUG] no ts");
 	});
 
-	it("falls back to UNKNOWN when the level is empty", () => {
-		const entry = { level: "", message: "x" } as unknown as LogEntry;
+	it("falls back to UNKNOWN when the server sends an empty level", async () => {
+		// LogLevel has no empty member, so the row has to come off the wire.
+		const body = { logs: [{ level: "", message: "x" }], count: 1 };
+		vi.stubGlobal(
+			"fetch",
+			vi.fn<typeof fetch>().mockResolvedValue(Response.json(body)),
+		);
+		const [entry] = await getContainerLogsParsed("c1", "local");
+		vi.unstubAllGlobals();
+
 		expect(formatLogEntryLine(entry)).toBe("[] [UNKNOWN] x");
 	});
 
@@ -61,22 +81,22 @@ class FakeBlob {
 describe("downloadLogs", () => {
 	let capturedBlob: FakeBlob | null;
 	let anchor: HTMLAnchorElement;
-	let clickSpy: ReturnType<typeof vi.fn>;
+	let clickSpy: Mock<() => void>;
 
 	beforeEach(() => {
 		vi.useFakeTimers();
 		vi.setSystemTime(new Date("2026-07-15T12:34:56.789Z"));
 
 		capturedBlob = null;
-		clickSpy = vi.fn();
+		clickSpy = vi.fn<() => void>();
 
 		vi.stubGlobal("Blob", FakeBlob);
 		vi.stubGlobal("URL", {
-			createObjectURL: vi.fn((blob: FakeBlob) => {
+			createObjectURL: vi.fn<(blob: FakeBlob) => string>((blob) => {
 				capturedBlob = blob;
 				return "blob:mock";
 			}),
-			revokeObjectURL: vi.fn(),
+			revokeObjectURL: vi.fn<(url: string) => void>(),
 		});
 
 		anchor = document.createElement("a");
@@ -123,5 +143,31 @@ describe("downloadLogs", () => {
 		expect(capturedBlob?.content).toBe(
 			"[2026-07-15T00:00:00.000Z] [INFO] a\n[] [ERROR] b",
 		);
+	});
+
+	const missing: LogSource[] = [
+		{
+			host: "prod",
+			containerId: "api1",
+			containerName: "api",
+			status: "failed",
+			error: "daemon exploded",
+		},
+	];
+
+	it("heads an incomplete text export with the missing sources", () => {
+		downloadLogs(entries, "stack", "txt", missing);
+		expect(capturedBlob?.content).toBe(
+			"# Incomplete: 1 source missing\n# api on prod: daemon exploded\n[2026-07-15T00:00:00.000Z] [INFO] a\n[] [ERROR] b",
+		);
+	});
+
+	it("wraps an incomplete JSON export with the missing sources", () => {
+		downloadLogs(entries, "stack", "json", missing);
+		expect(JSON.parse(capturedBlob?.content ?? "")).toEqual({
+			incomplete: true,
+			missingSources: missing,
+			logs: entries,
+		});
 	});
 });

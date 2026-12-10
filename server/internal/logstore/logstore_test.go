@@ -15,6 +15,7 @@ import (
 
 	"github.com/AmoabaKelvin/logdeck/internal/config"
 	"github.com/AmoabaKelvin/logdeck/internal/docker"
+	"github.com/AmoabaKelvin/logdeck/internal/health"
 	"github.com/AmoabaKelvin/logdeck/internal/logstream"
 	"github.com/AmoabaKelvin/logdeck/internal/models"
 )
@@ -762,6 +763,45 @@ func TestStoreRequestsRecoverableSubscription(t *testing.T) {
 	store.Wait()
 }
 
+func TestBackfillOutcomesReachCollectionHealth(t *testing.T) {
+	store := newTestStore(t)
+	store.health = health.NewTracker()
+	engine := newFakeEngine(
+		containerInfo("local", "aaa", "web", baseTime),
+		containerInfo("local", "bbb", "syslogged", baseTime),
+		containerInfo("local", "ccc", "flaky", baseTime),
+	)
+	engine.tail = func(host, id string, opts models.LogOptions, emit func(models.LogEntry)) error {
+		switch id {
+		case "bbb":
+			return errors.New(`configured logging driver does not support reading`)
+		case "ccc":
+			return errors.New("read: connection reset")
+		}
+		return nil
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer func() {
+		cancel()
+		store.Wait()
+	}()
+	store.start(ctx, &fakeHub{}, func() Engine { return engine })
+
+	stored := func(id string) string {
+		for _, c := range store.health.Report([]string{"local"}).Hosts[0].Containers {
+			if c.ID == id && c.Stored != nil {
+				return c.Stored.State
+			}
+		}
+		return ""
+	}
+	waitFor(t, "backfill outcomes", func() bool {
+		return stored("aaa") == health.StateOK &&
+			stored("bbb") == health.StateExcluded &&
+			stored("ccc") == health.StateFailing
+	})
+}
+
 func TestRecoveryHintTriggersImmediateBackfill(t *testing.T) {
 	store := newTestStore(t)
 	hub := &fakeHub{}
@@ -1506,6 +1546,39 @@ func TestRepeatedGapTimestampDuringBackfillRemainsPending(t *testing.T) {
 	}
 }
 
+// A stream that went quiet must not pin the resume point: a complete read saw
+// both streams, so the next backfill resumes from it.
+func TestCompleteBackfillAdvancesAQuietStream(t *testing.T) {
+	store := newTestStore(t)
+	key := genKey{"local", "aaa"}
+	quietSince := baseTime.Add(-72 * time.Hour)
+
+	writeEntries(t, store, key, "web",
+		entryAt(quietSince, "stdout", "banner"),
+		entryAt(baseTime, "stderr", "tick 1"),
+	)
+	markInitialBackfillDone(t, store, key, "web")
+
+	newest := baseTime.Add(time.Second)
+	engine := newFakeEngine(containerInfo("local", "aaa", "web", quietSince))
+	engine.tail = func(_, _ string, _ models.LogOptions, emit func(models.LogEntry)) error {
+		emit(entryAt(baseTime, "stderr", "tick 1"))
+		emit(entryAt(newest, "stderr", "tick 2"))
+		return nil
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	store.start(ctx, &fakeHub{}, func() Engine { return engine })
+
+	want := newest.Add(-backfillOverlap).UTC().Format(time.RFC3339Nano)
+	waitFor(t, "resume point to pass the quiet stream", func() bool {
+		since, err := store.backfillSince(context.Background(), key, quietSince.Unix())
+		return err == nil && since == want
+	})
+	cancel()
+	store.Wait()
+}
+
 // TestSuccessfulBackfillIsNotRetried: the attempt budget counts failures, not
 // successes. Re-reading a healthy generation every sync would re-scan its whole
 // engine log, and would burn the budget that gap healing depends on.
@@ -1880,5 +1953,31 @@ func TestRetentionHonorsCapLoweredAtRuntime(t *testing.T) {
 	}
 	if oldest == baseTime.UnixNano() {
 		t.Fatal("the oldest line survived; eviction must be oldest-first")
+	}
+}
+
+func TestWriterBacksOffAfterFailedCommit(t *testing.T) {
+	s := newTestStore(t)
+	if _, err := s.writerDB.Exec("PRAGMA query_only(1)"); err != nil {
+		t.Fatal(err)
+	}
+	key := genKey{"local", "web"}
+	done := make(chan struct{})
+	start := time.Now()
+	go func() {
+		defer close(done)
+		s.writeLoop()
+	}()
+	for i := range batchLines {
+		s.ingestCh <- ingestMsg{kind: msgLine, key: key, name: "web",
+			line: lineFromEntry(entryAt(baseTime.Add(time.Duration(i)*time.Millisecond), "stdout", "hello"))}
+	}
+	close(s.ingestCh)
+	<-done
+	if elapsed := time.Since(start); elapsed < minCommitBackoff {
+		t.Fatalf("writer retried after %s, want at least %s", elapsed, minCommitBackoff)
+	}
+	if s.gapAt(key) == 0 {
+		t.Fatal("dropped batch left no gap to re-read")
 	}
 }

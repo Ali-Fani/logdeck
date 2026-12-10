@@ -1,4 +1,5 @@
 import { useVirtualizer } from "@tanstack/react-virtual";
+import { format } from "date-fns";
 import type React from "react";
 import {
 	useCallback,
@@ -12,9 +13,11 @@ import {
 import { toast } from "sonner";
 
 import { Button } from "@/components/ui/button";
-import { Card, CardHeader } from "@/components/ui/card";
 import { Spinner } from "@/components/ui/spinner";
-import type { AggregateLogTarget } from "@/features/containers/api/get-aggregated-logs";
+import type {
+	AggregateLogTarget,
+	LogSource,
+} from "@/features/containers/api/get-aggregated-logs";
 import {
 	getAggregatedLogs,
 	streamAggregatedLogs,
@@ -30,17 +33,26 @@ import {
 } from "@/features/containers/api/get-container-logs-parsed";
 import { useContainerLogStream } from "@/features/containers/hooks/use-container-log-stream";
 import { useDebouncedValue } from "@/features/containers/hooks/use-debounced-value";
+import type { HistoryScope } from "@/features/containers/api/get-history";
 import { useHistoryLogs } from "@/features/containers/hooks/use-history-logs";
 import { useHistoryStatus } from "@/features/containers/hooks/use-history-status";
+import {
+	type FieldTerm,
+	formatFieldTerm,
+	splitFieldTerms,
+} from "@/lib/field-filter";
 import { mapRawRangeToGroupedRange } from "./animated-range";
-import { downloadLogs, formatLogEntryLine } from "./log-export";
+import {
+	downloadLogs,
+	formatLogEntryLine,
+	formatMissingSource,
+} from "./log-export";
 import { LogList } from "./log-list";
-import { PageToolbar } from "./page-toolbar";
-import { SheetToolbar } from "./sheet-toolbar";
+import { LogToolbar } from "./log-toolbar";
 import { ShortcutHelpDialog } from "./shortcut-help";
 import { resolveTimeRange } from "./time-range";
-import type { LogViewerToolbarProps } from "./toolbar-shared";
 import { useLogFiltering } from "./use-log-filtering";
+import { DEFAULT_LOG_FONT_SIZE, useLogFontSize } from "./use-log-font-size";
 import { navigatePins, useLogPins } from "./use-log-pins";
 import { useLogSearch, useSearchMatches } from "./use-log-search";
 import { LOG_LEVELS, type LogViewState } from "./use-log-view-state";
@@ -48,6 +60,31 @@ import { LOG_LEVELS, type LogViewState } from "./use-log-view-state";
 // Typing in the search box changes a server query key in history mode; wait
 // for the user to pause before spending a round-trip.
 const HISTORY_SEARCH_DEBOUNCE_MS = 300;
+
+// History filters fields server-side; a stable empty list keeps the live
+// filter memo from rerunning there.
+const NO_FIELD_TERMS: FieldTerm[] = [];
+
+function sourceKey(source: { host: string; containerId: string }): string {
+	return `${source.host}~${source.containerId}`;
+}
+
+function formatScannedTo(iso: string): string {
+	return format(new Date(iso), "MMM d, HH:mm:ss");
+}
+
+function historyEmptyMessage(
+	error: Error | null,
+	hasOlder: boolean,
+	scannedToLabel: string | null,
+): string {
+	if (error)
+		return "Could not load stored logs. Adjust the filters or try again.";
+	if (!hasOlder) return "No stored logs match these filters";
+	if (scannedToLabel)
+		return `No matches yet, searched back to ${scannedToLabel}.`;
+	return "No matches in this window yet. Load older to keep looking.";
+}
 
 export interface LogViewerHandle {
 	// Used after a container recreate: restart the stream (or refetch) so the
@@ -73,6 +110,8 @@ interface LogViewerProps {
 	// The container no longer exists: stored logs are the only source, so the
 	// viewer is locked to history and the source toggle is hidden.
 	historyOnly?: boolean;
+	// The stored logs History mode reads. Without it the viewer is live-only.
+	history?: HistoryScope;
 	ref?: React.Ref<LogViewerHandle>;
 }
 
@@ -84,11 +123,13 @@ export function LogViewer({
 	viewState,
 	targets,
 	historyOnly = false,
+	history,
 	ref,
 }: LogViewerProps) {
 	const {
 		source,
 		searchText,
+		setSearchText,
 		useRegex,
 		selectedLevels,
 		showTimestamps,
@@ -96,6 +137,8 @@ export function LogViewer({
 		logLines,
 		setLogLines,
 		timeRange,
+		isFullscreen,
+		setIsFullscreen,
 	} = viewState;
 
 	const [excludeMatches, setExcludeMatches] = useState(false);
@@ -108,14 +151,26 @@ export function LogViewer({
 	);
 	const [lastClickedIndex, setLastClickedIndex] = useState<number | null>(null);
 	const [showShortcutHelp, setShowShortcutHelp] = useState(false);
+	const { fontSize, stepFontSize } = useLogFontSize();
 	const parentRef = useRef<HTMLDivElement>(null);
+	const fullscreenRef = useRef<HTMLDivElement>(null);
 	const searchInputRef = useRef<HTMLInputElement>(null);
 	const autoScrollRef = useRef(autoScroll);
 	const historyScrollAnchorRef = useRef<number | null>(null);
 	const previousHistoryCountRef = useRef(0);
 
+	// key=value terms filter by field; the rest of the box searches as before.
+	// A regex is taken whole.
+	const { terms: fieldTerms, text: freeText } = useMemo(
+		() =>
+			useRegex
+				? { terms: NO_FIELD_TERMS, text: searchText }
+				: splitFieldTerms(searchText),
+		[searchText, useRegex],
+	);
+
 	const { searchParsed, highlightSearchText } = useLogSearch(
-		searchText,
+		freeText,
 		useRegex,
 	);
 
@@ -135,11 +190,44 @@ export function LogViewer({
 	}, []);
 
 	// Anchor relative presets once per time-range change (not per render) so
-	// the fetch callback identity stays stable between changes.
+	// the fetch callback identity stays stable between changes. Refresh moves
+	// the anchor so "Last 15 min" means the last 15 minutes again.
+	const [anchor, setAnchor] = useState(() => ({ timeRange, now: Date.now() }));
+	if (
+		anchor.timeRange.preset !== timeRange.preset ||
+		anchor.timeRange.since !== timeRange.since ||
+		anchor.timeRange.until !== timeRange.until
+	) {
+		setAnchor({ timeRange, now: Date.now() });
+	}
 	const { since, until } = useMemo(
-		() => resolveTimeRange(timeRange),
-		[timeRange],
+		() => resolveTimeRange(timeRange, anchor.now),
+		[timeRange, anchor.now],
 	);
+
+	// Aggregate mode: sources whose logs could not be read, by host~id. An
+	// entry stays until a later read or source line reports that source
+	// readable again, so lines from healthy sources never hide a broken one.
+	const [failedSources, setFailedSources] = useState<
+		ReadonlyMap<string, LogSource>
+	>(() => new Map());
+	// Each read reports through its own recorder; starting a new read retires
+	// the old one, so a superseded read cannot bring back a cleared failure.
+	const sourceReadRef = useRef(0);
+	const newSourceRecorder = useCallback(() => {
+		const read = ++sourceReadRef.current;
+		return (source: LogSource) => {
+			if (read !== sourceReadRef.current) return;
+			setFailedSources((prev) => {
+				const key = sourceKey(source);
+				if (source.status === "failed") return new Map(prev).set(key, source);
+				if (!prev.has(key)) return prev;
+				const next = new Map(prev);
+				next.delete(key);
+				return next;
+			});
+		};
+	}, []);
 
 	// Aggregate mode reuses the single-stream hook untouched: the targets are
 	// baked into the fetch/stream functions, and a targets-derived key stands
@@ -148,9 +236,9 @@ export function LogViewer({
 		() =>
 			targets
 				? (_id: string, _host: string, options: ContainerLogsOptions) =>
-						getAggregatedLogs(targets, options)
+						getAggregatedLogs(targets, options, newSourceRecorder())
 				: getContainerLogsParsed,
-		[targets],
+		[targets, newSourceRecorder],
 	);
 	const streamLogs = useMemo(
 		() =>
@@ -160,41 +248,81 @@ export function LogViewer({
 						_host: string,
 						options: ContainerLogsOptions,
 						signal: AbortSignal,
-					) => streamAggregatedLogs(targets, options, signal)
+					) =>
+						streamAggregatedLogs(targets, options, signal, newSourceRecorder())
 				: streamContainerLogsParsed,
-		[targets],
+		[targets, newSourceRecorder],
 	);
 	const streamContainerId = targets
 		? targets.map((t) => t.id).join(",")
 		: containerId;
 	const streamHost = targets ? "aggregate" : host;
 
-	// History reads a single container's stored logs by name, so it is offered
-	// on the page variant only (the sheet stays live; aggregate views have no
-	// per-container store to read).
-	const supportsHistory = variant === "page" && !targets;
+	// The sheet is transformed, so a fixed child would fill it, not the viewport.
+	const canFullscreen = variant === "page";
+	const showFullscreen = canFullscreen && isFullscreen;
+
+	// The page behind the overlay must not take focus. Inert everything beside
+	// the viewer up to the route root; portals and the toaster sit outside it.
+	useEffect(() => {
+		const root = fullscreenRef.current;
+		if (!showFullscreen || !root) return;
+		const stop = root.closest(".isolate") ?? document.body;
+		const inerted: Element[] = [];
+		for (
+			let el: Element = root;
+			el.parentElement && el !== stop;
+			el = el.parentElement
+		) {
+			for (const sibling of el.parentElement.children) {
+				if (sibling === el || sibling.hasAttribute("inert")) continue;
+				sibling.setAttribute("inert", "");
+				inerted.push(sibling);
+			}
+		}
+		return () => {
+			for (const el of inerted) el.removeAttribute("inert");
+		};
+	}, [showFullscreen]);
+
+	const supportsHistory = history !== undefined;
 	const { data: historyStatus } = useHistoryStatus(supportsHistory);
 	const historyEnabled = supportsHistory && historyStatus?.enabled === true;
 	const isHistory =
 		supportsHistory &&
 		(historyOnly || (historyEnabled && source === "history"));
 
-	const historyContainer = (containerName ?? containerId ?? "").replace(
-		/^\//,
-		"",
-	);
+	// Only the live view reads sources, and only current members count.
+	const missingSources = useMemo(() => {
+		if (!targets || isHistory || failedSources.size === 0) return [];
+		const current = new Set(
+			targets.map((t) => sourceKey({ host: t.host, containerId: t.id })),
+		);
+		return [...failedSources.values()].filter((s) => current.has(sourceKey(s)));
+	}, [targets, isHistory, failedSources]);
+
+	const title = (containerName ?? containerId ?? "").replace(/^\//, "");
+	// Rows name their container whenever the view can hold more than one.
+	const showContainerName =
+		targets !== undefined ||
+		(history !== undefined && history.container === undefined);
 	// The store filters server-side, so search goes with the request. Two cases
 	// stay client-side instead: "exclude matches" needs the non-matching lines
 	// the server would drop, and an invalid regex has nothing to send.
 	const historySearch =
-		excludeMatches || (useRegex && searchParsed.error) ? "" : searchText;
+		excludeMatches || (useRegex && searchParsed.error) ? "" : freeText;
 	const debouncedHistorySearch = useDebouncedValue(
 		historySearch,
+		HISTORY_SEARCH_DEBOUNCE_MS,
+	);
+	const debouncedHistoryWhere = useDebouncedValue(
+		fieldTerms.map((term) => term.raw).join(" "),
 		HISTORY_SEARCH_DEBOUNCE_MS,
 	);
 
 	const {
 		logs: historyLogs,
+		scannedTo,
 		error: historyError,
 		isLoading: isLoadingHistory,
 		isFetchingOlder,
@@ -203,13 +331,14 @@ export function LogViewer({
 		refetch: refetchHistory,
 	} = useHistoryLogs({
 		enabled: isHistory,
-		container: historyContainer,
+		scope: history ?? {},
 		host,
 		since,
 		until,
 		levels: selectedLevels,
 		search: debouncedHistorySearch,
 		regex: useRegex,
+		where: debouncedHistoryWhere,
 	});
 
 	// A failure with nothing on screen already explains itself through the empty
@@ -287,9 +416,10 @@ export function LogViewer({
 		logs,
 		selectedLevels,
 		excludeMatches,
-		searchText,
+		searchText: freeText,
 		useRegex,
 		searchParsed,
+		fieldTerms: isHistory ? NO_FIELD_TERMS : fieldTerms,
 	});
 
 	// History filters by level server-side, so the loaded entries only ever show
@@ -314,24 +444,38 @@ export function LogViewer({
 		resetPinsRef.current = resetPins;
 	}, [resetPins]);
 
+	const clearSelection = useCallback(() => {
+		setSelectedIndices(new Set());
+		setLastClickedIndex(null);
+	}, []);
+
 	// Pins and selection are row indices, and live rows and stored rows are
 	// different data: carrying them across a source switch would highlight
 	// arbitrary lines. "Exclude matches" goes too — it is hidden in history.
-	// biome-ignore lint/correctness/useExhaustiveDependencies: reset on source switch only
 	useEffect(() => {
 		resetPinsRef.current();
 		clearSelection();
 		setExcludeMatches(false);
-	}, [isHistory]);
+	}, [isHistory, clearSelection]);
 
 	const {
 		searchMatches,
 		searchMatchSet,
 		currentMatchIndex,
 		setCurrentMatchIndex,
-	} = useSearchMatches({ filteredLogs, searchText, useRegex, searchParsed });
+	} = useSearchMatches({
+		filteredLogs,
+		searchText: freeText,
+		useRegex,
+		searchParsed,
+	});
 
 	const handleRefresh = () => {
+		// A new since changes the fetch inputs, which refetches on its own.
+		if (timeRange.preset !== "all" && timeRange.preset !== "custom") {
+			setAnchor({ timeRange, now: Date.now() });
+			return;
+		}
 		if (isHistory) {
 			void refetchHistory();
 			return;
@@ -368,21 +512,20 @@ export function LogViewer({
 		};
 	}, []);
 
-	useImperativeHandle(
-		ref,
-		() => ({
-			refreshAfterRecreate: async () => {
-				if (isStreaming) {
-					stopStreaming();
-					await new Promise((resolve) => setTimeout(resolve, 100));
-					void startStreaming();
-				} else {
-					await fetchLogs();
-				}
-			},
-		}),
-		[isStreaming, stopStreaming, startStreaming, fetchLogs],
-	);
+	// Restart the stream (or refetch) so every source is read again.
+	const reloadLogs = useCallback(async () => {
+		if (isStreaming) {
+			stopStreaming();
+			await new Promise((resolve) => setTimeout(resolve, 100));
+			void startStreaming();
+		} else {
+			await fetchLogs();
+		}
+	}, [isStreaming, stopStreaming, startStreaming, fetchLogs]);
+
+	useImperativeHandle(ref, () => ({ refreshAfterRecreate: reloadLogs }), [
+		reloadLogs,
+	]);
 
 	const handleLogLinesChange = (value: string) => {
 		const num = parseInt(value, 10);
@@ -403,10 +546,17 @@ export function LogViewer({
 			});
 	};
 
-	const clearSelection = useCallback(() => {
-		setSelectedIndices(new Set());
-		setLastClickedIndex(null);
-	}, []);
+	// Clicking a value in an expanded JSON line filters by it. Regex mode takes
+	// the box whole, so it offers no clickable values.
+	const addFieldFilter = useCallback(
+		(key: string, value: string) => {
+			const term = formatFieldTerm(key, value);
+			const current = searchText.trim();
+			if (splitFieldTerms(current).terms.some((t) => t.raw === term)) return;
+			setSearchText(current ? `${current} ${term}` : term);
+		},
+		[searchText, setSearchText],
+	);
 
 	const toggleJsonExpanded = useCallback((index: number) => {
 		setExpandedJsonRows((prev) => {
@@ -449,7 +599,7 @@ export function LogViewer({
 			toast.error("No logs to download");
 			return;
 		}
-		downloadLogs(filteredLogs, containerName, format);
+		downloadLogs(filteredLogs, containerName, format, missingSources);
 		toast.success(`Logs downloaded as ${format.toUpperCase()}`);
 	};
 
@@ -514,20 +664,27 @@ export function LogViewer({
 			});
 	}, [selectedIndices, filteredLogs, clearSelection]);
 
-	// biome-ignore lint/correctness/useExhaustiveDependencies: intentionally clear selection on data changes
+	// Selection and expanded rows are filtered-row indices: clear them whenever
+	// the filters change.
 	useEffect(() => {
 		clearSelection();
 		setExpandedJsonRows(new Set());
-	}, [searchText, excludeMatches, selectedLevels, useRegex]);
+	}, [searchText, excludeMatches, selectedLevels, useRegex, clearSelection]);
 
 	// The virtualizer must be created before the navigation callbacks that
 	// scroll through it.
 	const rowVirtualizer = useVirtualizer({
 		count: filteredLogs.length,
 		getScrollElement: () => parentRef.current,
-		estimateSize: () => (wrapText ? 60 : 36),
+		estimateSize: () =>
+			((wrapText ? 60 : 36) * fontSize) / DEFAULT_LOG_FONT_SIZE,
 		overscan: 5,
 	});
+
+	// Cached row heights belong to the old text size.
+	useEffect(() => {
+		rowVirtualizer.measure();
+	}, [fontSize, rowVirtualizer]);
 
 	const goToPreviousMatch = useCallback(() => {
 		if (searchMatches.length === 0) return;
@@ -675,6 +832,8 @@ export function LogViewer({
 						"input, textarea, select, [contenteditable='true'], [role='textbox']",
 					))
 			) {
+				// Esc leaves the field first, so the next one can exit fullscreen.
+				if (showFullscreen && event.key === "Escape") target.blur();
 				return;
 			}
 
@@ -684,13 +843,35 @@ export function LogViewer({
 				return;
 			}
 
+			if (canFullscreen && lowerKey === "f") {
+				event.preventDefault();
+				setIsFullscreen(!isFullscreen);
+				return;
+			}
+
+			if (showFullscreen && event.key === "Escape") {
+				event.preventDefault();
+				setIsFullscreen(false);
+				return;
+			}
+
+			if (event.key === "+" || event.key === "=" || event.key === "-") {
+				event.preventDefault();
+				stepFontSize(event.key === "-" ? -1 : 1);
+				return;
+			}
+
 			if (event.key === "/") {
 				event.preventDefault();
 				focusSearchInput();
 				return;
 			}
 
-			if (lowerKey === "j" || event.key === "ArrowDown") {
+			// Arrows scroll the page unless the log list has focus.
+			const arrowsMoveLines =
+				showFullscreen || !!parentRef.current?.contains(document.activeElement);
+
+			if (lowerKey === "j" || (event.key === "ArrowDown" && arrowsMoveLines)) {
 				event.preventDefault();
 				if (event.shiftKey) {
 					extendSelectionByLine(1);
@@ -700,7 +881,7 @@ export function LogViewer({
 				return;
 			}
 
-			if (lowerKey === "k" || event.key === "ArrowUp") {
+			if (lowerKey === "k" || (event.key === "ArrowUp" && arrowsMoveLines)) {
 				event.preventDefault();
 				if (event.shiftKey) {
 					extendSelectionByLine(-1);
@@ -730,6 +911,11 @@ export function LogViewer({
 			}
 		};
 	}, [
+		canFullscreen,
+		showFullscreen,
+		isFullscreen,
+		setIsFullscreen,
+		stepFontSize,
 		focusSearchInput,
 		goToAdjacentLogLine,
 		extendSelectionByLine,
@@ -795,9 +981,16 @@ export function LogViewer({
 	// A page can come back empty with a cursor still pointing further back, so
 	// the slot must render on "more to load" as well as on content — otherwise
 	// there is no way to continue.
+	const scannedToLabel =
+		hasOlder && scannedTo ? formatScannedTo(scannedTo) : null;
 	const historyTopSlot =
 		isHistory && (hasOlder || logs.length > 0) ? (
-			<div className="flex items-center justify-center border-b px-3 py-2">
+			<div className="flex flex-wrap items-center justify-center gap-x-3 gap-y-1 border-b px-3 py-2">
+				{scannedToLabel && (
+					<span className="text-xs text-muted-foreground">
+						Searched back to {scannedToLabel}
+					</span>
+				)}
 				{hasOlder ? (
 					<Button
 						variant="outline"
@@ -811,6 +1004,8 @@ export function LogViewer({
 								<Spinner className="mr-2 size-3.5" />
 								Loading older…
 							</>
+						) : scannedToLabel ? (
+							"Search older"
 						) : (
 							"Load older"
 						)}
@@ -823,55 +1018,95 @@ export function LogViewer({
 			</div>
 		) : null;
 
-	const toolbarProps: LogViewerToolbarProps = {
-		viewState,
-		searchParsed,
-		searchInputRef,
-		excludeMatches,
-		setExcludeMatches,
-		autoScroll,
-		setAutoScroll,
-		availableLogLevels: levelFilterOptions,
-		searchMatches,
-		currentMatchIndex,
-		onPreviousMatch: goToPreviousMatch,
-		onNextMatch: goToNextMatch,
-		sortedPinnedIndices,
-		currentPinnedIndex,
-		onNavigatePins: goToPinnedByOffset,
-		isStreaming,
-		isStreamPaused,
-		isReconnecting,
-		isLoadingLogs,
-		bufferedCount,
-		onToggleStreaming: toggleStreaming,
-		onTogglePause: togglePauseStreaming,
-		onRefresh: handleRefresh,
-		onLogLinesChange: handleLogLinesChange,
-		onDownload: handleDownloadLogs,
-		onShowShortcutHelp: () => setShowShortcutHelp(true),
-	};
+	const toolbar = (
+		<LogToolbar
+			viewState={viewState}
+			searchParsed={searchParsed}
+			freeText={freeText}
+			searchInputRef={searchInputRef}
+			excludeMatches={excludeMatches}
+			setExcludeMatches={setExcludeMatches}
+			autoScroll={autoScroll}
+			setAutoScroll={setAutoScroll}
+			availableLogLevels={levelFilterOptions}
+			searchMatches={searchMatches}
+			currentMatchIndex={currentMatchIndex}
+			onPreviousMatch={goToPreviousMatch}
+			onNextMatch={goToNextMatch}
+			sortedPinnedIndices={sortedPinnedIndices}
+			currentPinnedIndex={currentPinnedIndex}
+			onNavigatePins={goToPinnedByOffset}
+			isStreaming={isStreaming}
+			isStreamPaused={isStreamPaused}
+			isReconnecting={isReconnecting}
+			isLoadingLogs={isLoadingLogs}
+			bufferedCount={bufferedCount}
+			onToggleStreaming={toggleStreaming}
+			onTogglePause={togglePauseStreaming}
+			onRefresh={handleRefresh}
+			onLogLinesChange={handleLogLinesChange}
+			fontSize={fontSize}
+			onStepFontSize={stepFontSize}
+			onDownload={handleDownloadLogs}
+			onShowShortcutHelp={() => setShowShortcutHelp(true)}
+			totalCount={logs.length}
+			filteredCount={filteredLogs.length}
+			isHistory={isHistory}
+			showSourceToggle={historyEnabled && !historyOnly}
+			title={title}
+			canFullscreen={canFullscreen}
+		/>
+	);
+
+	const coverageBanner =
+		missingSources.length > 0 ? (
+			<div className="flex shrink-0 items-start gap-3 border-b border-amber-500/40 bg-amber-500/5 px-3 py-2">
+				<div className="min-w-0 flex-1">
+					<p className="text-base font-medium sm:text-sm">
+						Incomplete: {missingSources.length} source
+						{missingSources.length === 1 ? "" : "s"} missing
+					</p>
+					{missingSources.map((missing) => (
+						<p
+							key={sourceKey(missing)}
+							className="mt-0.5 truncate text-xs text-muted-foreground"
+							title={formatMissingSource(missing)}
+						>
+							{formatMissingSource(missing)}
+						</p>
+					))}
+				</div>
+				<Button
+					variant="outline"
+					size="sm"
+					onClick={() => void reloadLogs()}
+					className="h-8 text-xs"
+				>
+					Retry
+				</Button>
+			</div>
+		) : null;
 
 	const logList = (
 		<LogList
 			variant={variant}
+			isFullscreen={showFullscreen}
 			parentRef={parentRef}
 			rowVirtualizer={rowVirtualizer}
 			isLoadingLogs={isLoadingLogs}
 			totalCount={logs.length}
 			emptyMessage={
 				isHistory
-					? historyError
-						? "Could not load stored logs. Adjust the filters or try again."
-						: "No stored logs match these filters"
+					? historyEmptyMessage(historyError, hasOlder, scannedToLabel)
 					: undefined
 			}
 			topSlot={historyTopSlot}
 			filteredLogs={filteredLogs}
 			filteredToOriginalIndex={filteredToOriginalIndex}
 			wrapText={wrapText}
+			fontSize={fontSize}
 			showTimestamps={showTimestamps}
-			showContainerName={targets !== undefined}
+			showContainerName={showContainerName}
 			searchMatches={searchMatches}
 			searchMatchSet={searchMatchSet}
 			currentMatchIndex={currentMatchIndex}
@@ -882,6 +1117,7 @@ export function LogViewer({
 			highlightSearchText={highlightSearchText}
 			onLogClick={handleLogClick}
 			onToggleJson={toggleJsonExpanded}
+			onAddFieldFilter={useRegex ? undefined : addFieldFilter}
 			onCopyEntry={handleCopyLog}
 			allSelectedArePinned={allSelectedArePinned}
 			onCopySelected={handleCopySelected}
@@ -897,28 +1133,43 @@ export function LogViewer({
 		/>
 	);
 
-	if (variant === "page") {
+	if (showFullscreen) {
+		// Same element tree as the page branch, so toggling doesn't remount.
 		return (
-			<Card>
-				<CardHeader>
-					<PageToolbar
-						{...toolbarProps}
-						totalCount={logs.length}
-						filteredCount={filteredLogs.length}
-						isHistory={isHistory}
-						showSourceToggle={historyEnabled && !historyOnly}
-					/>
-				</CardHeader>
+			<div
+				ref={fullscreenRef}
+				className="fixed inset-0 z-50 flex flex-col bg-background"
+			>
+				<div className="shrink-0 border-b border-border/70 py-3 pr-4 pl-2.5">
+					{toolbar}
+				</div>
+				{coverageBanner}
 				{logList}
 				{shortcutHelpDialog}
-			</Card>
+			</div>
 		);
 	}
 
+	if (variant === "page") {
+		return (
+			<div className="flex flex-col lg:min-h-0 lg:flex-1">
+				<div className="shrink-0 border-y border-border/70 py-3">{toolbar}</div>
+				{coverageBanner}
+				{logList}
+				{shortcutHelpDialog}
+			</div>
+		);
+	}
+
+	// The sheet is a fixed-height column, so the list takes what the header
+	// leaves, the same way the page does on a wide screen.
 	return (
-		<div className="space-y-3">
-			<SheetToolbar {...toolbarProps} />
-			<Card>{logList}</Card>
+		<div className="flex min-h-0 flex-1 flex-col">
+			<div className="shrink-0 border-y border-border/70 px-4 py-3 sm:px-6">
+				{toolbar}
+			</div>
+			{coverageBanner}
+			<div className="flex min-h-0 flex-1 flex-col px-2 sm:px-4">{logList}</div>
 			{shortcutHelpDialog}
 		</div>
 	);

@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/AmoabaKelvin/logdeck/internal/docker"
+	"github.com/AmoabaKelvin/logdeck/internal/health"
 	"github.com/AmoabaKelvin/logdeck/internal/models"
 )
 
@@ -100,7 +101,7 @@ func (f *fakeClient) streamEvents(ctx context.Context) <-chan docker.EngineEvent
 	return out
 }
 
-func (f *fakeClient) openTail(ctx context.Context, host, id string, opts models.LogOptions, emit func(models.LogEntry)) error {
+func (f *fakeClient) openTail(ctx context.Context, host, id string, opts models.LogOptions, attached func(), emit func(models.LogEntry)) error {
 	key := containerKey{host: host, id: id}
 	f.mu.Lock()
 	f.active[key]++
@@ -112,6 +113,7 @@ func (f *fakeClient) openTail(ctx context.Context, host, id string, opts models.
 		f.mu.Unlock()
 	}()
 
+	attached()
 	if f.tailFn != nil {
 		return f.tailFn(ctx, host, id, opts, emit)
 	}
@@ -212,6 +214,7 @@ func TestSpecMatches(t *testing.T) {
 		{"name miss", ContainerSpec{Containers: []string{"web"}}, "h1", "db", nil, false},
 		{"docker project label", ContainerSpec{Projects: []string{"demo"}}, "h1", "db", map[string]string{"com.docker.compose.project": "demo"}, true},
 		{"podman project label", ContainerSpec{Projects: []string{"demo"}}, "h1", "db", map[string]string{"io.podman.compose.project": "demo"}, true},
+		{"logdeck stack label", ContainerSpec{Projects: []string{"shop"}}, "h1", "api", map[string]string{"io.logdeck.stack": "shop"}, true},
 		{"project miss", ContainerSpec{Projects: []string{"demo"}}, "h1", "db", map[string]string{"com.docker.compose.project": "other"}, false},
 		{"name or project", ContainerSpec{Containers: []string{"web"}, Projects: []string{"demo"}}, "h1", "db", map[string]string{"com.docker.compose.project": "demo"}, true},
 		{"host and name both required", ContainerSpec{Hosts: []string{"h2"}, Containers: []string{"web"}}, "h1", "web", nil, false},
@@ -270,7 +273,9 @@ func TestStartEventSpawnsTail(t *testing.T) {
 	f.events <- docker.EngineEvent{Host: "h1", ContainerID: "c9", ContainerName: "api", Action: "start",
 		Labels: map[string]string{"name": "api"}}
 
-	waitFor(t, "start event to spawn tail", func() bool { return f.activeTails(containerKey{"h1", "c9"}) == 1 })
+	// The pending empty snapshot can cancel the tail after it opens. Count
+	// starts so this assertion does not depend on observing that brief window.
+	waitFor(t, "start event to spawn tail", func() bool { return f.totalStarts(containerKey{"h1", "c9"}) == 1 })
 }
 
 func TestFirstRecordOnNewTailRequestsAttachmentRecovery(t *testing.T) {
@@ -475,6 +480,29 @@ func TestFailedHostListingPreservesTails(t *testing.T) {
 	waitFor(t, "healthy-host disappearance to cancel tail", func() bool { return f.activeTails(k2) == 0 })
 	if f.activeTails(k1) != 1 {
 		t.Error("tail on failed host was cancelled; it must be preserved")
+	}
+}
+
+func TestRemovedHostCancelsTails(t *testing.T) {
+	f := newFakeClient()
+	f.set(map[string][]models.ContainerInfo{
+		"h1": {ctr("c1", "web", "running", nil)},
+		"h2": {ctr("c2", "db", "running", nil)},
+	}, nil)
+	h := startHub(t, func() engineClient { return f })
+
+	rec := &recorder{}
+	h.Subscribe(ContainerSpec{}, models.LogOptions{}, rec.sink)
+	k1, k2 := containerKey{"h1", "c1"}, containerKey{"h2", "c2"}
+	waitFor(t, "both tails to start", func() bool { return f.activeTails(k1) == 1 && f.activeTails(k2) == 1 })
+
+	// h1 is removed from the config: it neither lists nor fails.
+	f.set(map[string][]models.ContainerInfo{"h2": {ctr("c2", "db", "running", nil)}}, nil)
+	h.Reconcile()
+
+	waitFor(t, "removed host's tail to stop", func() bool { return f.activeTails(k1) == 0 })
+	if f.activeTails(k2) != 1 {
+		t.Error("tail on a remaining host was cancelled")
 	}
 }
 
@@ -690,5 +718,51 @@ func TestReconcileBeforeRunDoesNotBlock(t *testing.T) {
 	case <-done:
 	case <-time.After(time.Second):
 		t.Fatal("Reconcile blocked before Run")
+	}
+}
+
+func TestHubRecordsCollectionHealth(t *testing.T) {
+	f := newFakeClient()
+	f.tailFn = func(ctx context.Context, host, id string, opts models.LogOptions, emit func(models.LogEntry)) error {
+		if id == "c2" {
+			return errors.New("read: connection reset")
+		}
+		<-ctx.Done()
+		return ctx.Err()
+	}
+	f.set(map[string][]models.ContainerInfo{
+		"h1": {ctr("c1", "quiet", "running", nil), ctr("c2", "broken", "running", nil)},
+	}, []docker.HostError{{HostName: "h2", Err: errors.New("dial tcp: connection refused")}})
+
+	h := newHub(func() engineClient { return f })
+	h.retryBaseDelay = time.Millisecond
+	h.retryMaxDelay = 4 * time.Millisecond
+	h.resyncInterval = time.Hour
+	h.health = health.NewTracker()
+	ctx, cancel := context.WithCancel(context.Background())
+	go h.Run(ctx)
+	t.Cleanup(func() {
+		cancel()
+		waitShutdown(t, h)
+	})
+	h.Subscribe(ContainerSpec{}, models.LogOptions{Tail: "0", ShowStdout: true, ShowStderr: true}, func(Record) {})
+
+	state := func(id string) string {
+		for _, host := range h.health.Report([]string{"h1"}).Hosts {
+			for _, c := range host.Containers {
+				if c.ID == id && c.Live != nil {
+					return c.Live.State
+				}
+			}
+		}
+		return ""
+	}
+	// A quiet container that never logs is still being collected.
+	waitFor(t, "quiet tail attached", func() bool { return state("c1") == health.StateOK })
+	waitFor(t, "broken tail failing", func() bool { return state("c2") == health.StateFailing })
+
+	failures := h.health.Failures()
+	if len(failures) != 2 || failures[0].Host != "h1" || failures[1].Host != "h2" {
+		t.Fatalf("failures = %+v, want h1 (broken container) and h2 (unreachable)", failures)
 	}
 }

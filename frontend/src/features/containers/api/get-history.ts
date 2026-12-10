@@ -1,4 +1,4 @@
-import { authenticatedFetch } from "@/lib/api-client";
+import { authenticatedFetch, readJson } from "@/lib/api-client";
 import { API_BASE_URL } from "@/types/api";
 import type { LogEntry, LogLevel } from "./get-container-logs-parsed";
 
@@ -33,16 +33,28 @@ export interface HistoryLogsPage {
 	// more history before this page.
 	nextCursor?: string;
 	count: number;
+	// Set when the server's scan budget cut the page short: how far
+	// back it searched. The page may then hold fewer entries than asked, even
+	// none, while nextCursor still points further back.
+	scannedTo?: string;
 }
 
-export interface HistoryLogsParams {
-	container: string;
+// Which containers to read: one by name, one Compose project's, or (neither
+// set) every container.
+export interface HistoryScope {
+	container?: string;
+	project?: string;
+}
+
+export interface HistoryLogsParams extends HistoryScope {
 	host?: string;
 	since?: string;
 	until?: string;
 	levels?: LogLevel[];
 	search?: string;
 	regex?: boolean;
+	// Field terms (key=value), filtered server-side.
+	where?: string;
 	limit?: number;
 	cursor?: string;
 }
@@ -50,6 +62,8 @@ export interface HistoryLogsParams {
 async function readError(response: Response, fallback: string): Promise<Error> {
 	const body = await response.text();
 	try {
+		// SAFETY: history_handlers.go writes error bodies as {"error": string}
+		// JSON or as plain text via http.Error, which JSON.parse throws on.
 		const parsed = JSON.parse(body) as { error?: string };
 		if (parsed.error) return new Error(parsed.error);
 	} catch {
@@ -67,7 +81,7 @@ export async function getHistoryStatus(): Promise<HistoryStatus> {
 		throw await readError(response, "Failed to fetch history status");
 	}
 
-	return response.json();
+	return readJson<HistoryStatus>(response);
 }
 
 export async function getHistoryContainers(): Promise<StoredContainer[]> {
@@ -79,8 +93,54 @@ export async function getHistoryContainers(): Promise<StoredContainer[]> {
 		throw await readError(response, "Failed to fetch stored containers");
 	}
 
-	const data: { containers: StoredContainer[] } = await response.json();
+	const data = await readJson<{ containers: StoredContainer[] }>(response);
 	return data.containers ?? [];
+}
+
+export interface StoredContainersPageParams {
+	search?: string;
+	sort?: "name" | "size";
+	limit?: number;
+	offset?: number;
+}
+
+export interface StoredContainersPage {
+	containers: StoredContainer[];
+	// Containers matching `search`; storedCount and removedCount ignore it.
+	total: number;
+	storedCount: number;
+	removedCount: number;
+}
+
+export async function getStoredContainersPage({
+	search,
+	sort,
+	limit,
+	offset,
+}: StoredContainersPageParams): Promise<StoredContainersPage> {
+	const query = new URLSearchParams();
+	if (search) query.set("search", search);
+	if (sort) query.set("sort", sort);
+	if (limit !== undefined) query.set("limit", String(limit));
+	if (offset) query.set("offset", String(offset));
+
+	const response = await authenticatedFetch(
+		`${BASE_URL}/containers?${query.toString()}`,
+		{ headers: { Accept: "application/json" } },
+	);
+
+	if (!response.ok) {
+		throw await readError(response, "Failed to fetch stored containers");
+	}
+
+	const data = await readJson<Partial<StoredContainersPage>>(response);
+	const containers = data.containers ?? [];
+	return {
+		containers,
+		total: data.total ?? containers.length,
+		storedCount: data.storedCount ?? containers.length,
+		removedCount: data.removedCount ?? 0,
+	};
 }
 
 export interface DeleteHistoryResult {
@@ -105,7 +165,7 @@ export async function deleteHistoryContainer(
 		throw await readError(response, `Failed to delete stored logs for ${name}`);
 	}
 
-	const data: Partial<DeleteHistoryResult> = await response.json();
+	const data = await readJson<Partial<DeleteHistoryResult>>(response);
 	return {
 		message: data.message ?? `Deleted stored logs for ${name}`,
 		linesDeleted: data.linesDeleted ?? 0,
@@ -116,17 +176,20 @@ export async function deleteHistoryContainer(
 // page (no cursor) is the newest, and `nextCursor` fetches older entries.
 export async function getHistoryLogs({
 	container,
+	project,
 	host,
 	since,
 	until,
 	levels,
 	search,
 	regex,
+	where,
 	limit,
 	cursor,
 }: HistoryLogsParams): Promise<HistoryLogsPage> {
 	const query = new URLSearchParams();
-	query.set("container", container);
+	if (container) query.set("container", container);
+	if (project) query.set("project", project);
 	if (host) query.set("host", host);
 	if (since) query.set("since", since);
 	if (until) query.set("until", until);
@@ -135,6 +198,7 @@ export async function getHistoryLogs({
 		query.set("search", search);
 		if (regex) query.set("regex", "true");
 	}
+	if (where) query.set("where", where);
 	if (limit !== undefined) query.set("limit", String(limit));
 	if (cursor) query.set("cursor", cursor);
 
@@ -144,12 +208,52 @@ export async function getHistoryLogs({
 	);
 
 	if (!response.ok) {
-		throw await readError(
-			response,
-			`Failed to fetch stored logs for ${container}`,
-		);
+		throw await readError(response, "Failed to fetch stored logs");
 	}
 
-	const data: HistoryLogsPage = await response.json();
+	const data = await readJson<HistoryLogsPage>(response);
 	return { ...data, logs: data.logs ?? [] };
+}
+
+export interface DeleteRemovedResult {
+	message: string;
+	containersDeleted: number;
+	linesDeleted: number;
+}
+
+// Drops the stored logs of every container that no longer exists on any host.
+export async function deleteRemovedHistory(): Promise<DeleteRemovedResult> {
+	const response = await authenticatedFetch(`${BASE_URL}/removed`, {
+		method: "DELETE",
+		headers: { Accept: "application/json" },
+	});
+
+	if (!response.ok) {
+		throw await readError(response, "Failed to delete removed containers");
+	}
+
+	const data = await readJson<Partial<DeleteRemovedResult>>(response);
+	return {
+		message: data.message ?? "Stored logs deleted",
+		containersDeleted: data.containersDeleted ?? 0,
+		linesDeleted: data.linesDeleted ?? 0,
+	};
+}
+
+export async function deleteAllHistory(): Promise<DeleteRemovedResult> {
+	const response = await authenticatedFetch(`${BASE_URL}/containers`, {
+		method: "DELETE",
+		headers: { Accept: "application/json" },
+	});
+
+	if (!response.ok) {
+		throw await readError(response, "Failed to delete stored logs");
+	}
+
+	const data = await readJson<Partial<DeleteRemovedResult>>(response);
+	return {
+		message: data.message ?? "Stored logs deleted",
+		containersDeleted: data.containersDeleted ?? 0,
+		linesDeleted: data.linesDeleted ?? 0,
+	};
 }

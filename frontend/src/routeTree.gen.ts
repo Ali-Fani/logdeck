@@ -9,33 +9,19 @@
 // Additionally, you should also exclude this file from your linter and/or formatter to prevent it from being checked or modified.
 
 import { Route as rootRouteImport } from './routes/__root'
-import { Route as VolumesRouteImport } from './routes/volumes'
-import { Route as SettingsRouteImport } from './routes/settings'
-import { Route as NetworksRouteImport } from './routes/networks'
-import { Route as LoginRouteImport } from './routes/login'
-import { Route as ImagesRouteImport } from './routes/images'
 import { Route as IndexRouteImport } from './routes/index'
-import { Route as StacksProjectLogsRouteImport } from './routes/stacks/$project/logs'
+import { Route as ImagesRouteImport } from './routes/images'
+import { Route as LoginRouteImport } from './routes/login'
+import { Route as NetworksRouteImport } from './routes/networks'
+import { Route as SearchRouteImport } from './routes/search'
+import { Route as SettingsRouteImport } from './routes/settings'
+import { Route as VolumesRouteImport } from './routes/volumes'
 import { Route as ContainersContainerIdLogsRouteImport } from './routes/containers/$containerId/logs'
+import { Route as StacksProjectLogsRouteImport } from './routes/stacks/$project/logs'
 
-const VolumesRoute = VolumesRouteImport.update({
-  id: '/volumes',
-  path: '/volumes',
-  getParentRoute: () => rootRouteImport,
-} as any)
-const SettingsRoute = SettingsRouteImport.update({
-  id: '/settings',
-  path: '/settings',
-  getParentRoute: () => rootRouteImport,
-} as any)
-const NetworksRoute = NetworksRouteImport.update({
-  id: '/networks',
-  path: '/networks',
-  getParentRoute: () => rootRouteImport,
-} as any)
-const LoginRoute = LoginRouteImport.update({
-  id: '/login',
-  path: '/login',
+const IndexRoute = IndexRouteImport.update({
+  id: '/',
+  path: '/',
   getParentRoute: () => rootRouteImport,
 } as any)
 const ImagesRoute = ImagesRouteImport.update({
@@ -43,14 +29,29 @@ const ImagesRoute = ImagesRouteImport.update({
   path: '/images',
   getParentRoute: () => rootRouteImport,
 } as any)
-const IndexRoute = IndexRouteImport.update({
-  id: '/',
-  path: '/',
+const LoginRoute = LoginRouteImport.update({
+  id: '/login',
+  path: '/login',
   getParentRoute: () => rootRouteImport,
 } as any)
-const StacksProjectLogsRoute = StacksProjectLogsRouteImport.update({
-  id: '/stacks/$project/logs',
-  path: '/stacks/$project/logs',
+const NetworksRoute = NetworksRouteImport.update({
+  id: '/networks',
+  path: '/networks',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const SearchRoute = SearchRouteImport.update({
+  id: '/search',
+  path: '/search',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const SettingsRoute = SettingsRouteImport.update({
+  id: '/settings',
+  path: '/settings',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const VolumesRoute = VolumesRouteImport.update({
+  id: '/volumes',
+  path: '/volumes',
   getParentRoute: () => rootRouteImport,
 } as any)
 const ContainersContainerIdLogsRoute =
@@ -59,12 +60,18 @@ const ContainersContainerIdLogsRoute =
     path: '/containers/$containerId/logs',
     getParentRoute: () => rootRouteImport,
   } as any)
+const StacksProjectLogsRoute = StacksProjectLogsRouteImport.update({
+  id: '/stacks/$project/logs',
+  path: '/stacks/$project/logs',
+  getParentRoute: () => rootRouteImport,
+} as any)
 
 export interface FileRoutesByFullPath {
   '/': typeof IndexRoute
   '/images': typeof ImagesRoute
   '/login': typeof LoginRoute
   '/networks': typeof NetworksRoute
+  '/search': typeof SearchRoute
   '/settings': typeof SettingsRoute
   '/volumes': typeof VolumesRoute
   '/containers/$containerId/logs': typeof ContainersContainerIdLogsRoute
@@ -75,6 +82,7 @@ export interface FileRoutesByTo {
   '/images': typeof ImagesRoute
   '/login': typeof LoginRoute
   '/networks': typeof NetworksRoute
+  '/search': typeof SearchRoute
   '/settings': typeof SettingsRoute
   '/volumes': typeof VolumesRoute
   '/containers/$containerId/logs': typeof ContainersContainerIdLogsRoute
@@ -86,6 +94,7 @@ export interface FileRoutesById {
   '/images': typeof ImagesRoute
   '/login': typeof LoginRoute
   '/networks': typeof NetworksRoute
+  '/search': typeof SearchRoute
   '/settings': typeof SettingsRoute
   '/volumes': typeof VolumesRoute
   '/containers/$containerId/logs': typeof ContainersContainerIdLogsRoute
@@ -98,6 +107,7 @@ export interface FileRouteTypes {
     | '/images'
     | '/login'
     | '/networks'
+    | '/search'
     | '/settings'
     | '/volumes'
     | '/containers/$containerId/logs'
@@ -108,6 +118,7 @@ export interface FileRouteTypes {
     | '/images'
     | '/login'
     | '/networks'
+    | '/search'
     | '/settings'
     | '/volumes'
     | '/containers/$containerId/logs'
@@ -118,6 +129,7 @@ export interface FileRouteTypes {
     | '/images'
     | '/login'
     | '/networks'
+    | '/search'
     | '/settings'
     | '/volumes'
     | '/containers/$containerId/logs'
@@ -129,6 +141,7 @@ export interface RootRouteChildren {
   ImagesRoute: typeof ImagesRoute
   LoginRoute: typeof LoginRoute
   NetworksRoute: typeof NetworksRoute
+  SearchRoute: typeof SearchRoute
   SettingsRoute: typeof SettingsRoute
   VolumesRoute: typeof VolumesRoute
   ContainersContainerIdLogsRoute: typeof ContainersContainerIdLogsRoute
@@ -137,32 +150,11 @@ export interface RootRouteChildren {
 
 declare module '@tanstack/react-router' {
   interface FileRoutesByPath {
-    '/volumes': {
-      id: '/volumes'
-      path: '/volumes'
-      fullPath: '/volumes'
-      preLoaderRoute: typeof VolumesRouteImport
-      parentRoute: typeof rootRouteImport
-    }
-    '/settings': {
-      id: '/settings'
-      path: '/settings'
-      fullPath: '/settings'
-      preLoaderRoute: typeof SettingsRouteImport
-      parentRoute: typeof rootRouteImport
-    }
-    '/networks': {
-      id: '/networks'
-      path: '/networks'
-      fullPath: '/networks'
-      preLoaderRoute: typeof NetworksRouteImport
-      parentRoute: typeof rootRouteImport
-    }
-    '/login': {
-      id: '/login'
-      path: '/login'
-      fullPath: '/login'
-      preLoaderRoute: typeof LoginRouteImport
+    '/': {
+      id: '/'
+      path: '/'
+      fullPath: '/'
+      preLoaderRoute: typeof IndexRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/images': {
@@ -172,18 +164,39 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof ImagesRouteImport
       parentRoute: typeof rootRouteImport
     }
-    '/': {
-      id: '/'
-      path: '/'
-      fullPath: '/'
-      preLoaderRoute: typeof IndexRouteImport
+    '/login': {
+      id: '/login'
+      path: '/login'
+      fullPath: '/login'
+      preLoaderRoute: typeof LoginRouteImport
       parentRoute: typeof rootRouteImport
     }
-    '/stacks/$project/logs': {
-      id: '/stacks/$project/logs'
-      path: '/stacks/$project/logs'
-      fullPath: '/stacks/$project/logs'
-      preLoaderRoute: typeof StacksProjectLogsRouteImport
+    '/networks': {
+      id: '/networks'
+      path: '/networks'
+      fullPath: '/networks'
+      preLoaderRoute: typeof NetworksRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/search': {
+      id: '/search'
+      path: '/search'
+      fullPath: '/search'
+      preLoaderRoute: typeof SearchRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/settings': {
+      id: '/settings'
+      path: '/settings'
+      fullPath: '/settings'
+      preLoaderRoute: typeof SettingsRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/volumes': {
+      id: '/volumes'
+      path: '/volumes'
+      fullPath: '/volumes'
+      preLoaderRoute: typeof VolumesRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/containers/$containerId/logs': {
@@ -191,6 +204,13 @@ declare module '@tanstack/react-router' {
       path: '/containers/$containerId/logs'
       fullPath: '/containers/$containerId/logs'
       preLoaderRoute: typeof ContainersContainerIdLogsRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/stacks/$project/logs': {
+      id: '/stacks/$project/logs'
+      path: '/stacks/$project/logs'
+      fullPath: '/stacks/$project/logs'
+      preLoaderRoute: typeof StacksProjectLogsRouteImport
       parentRoute: typeof rootRouteImport
     }
   }
@@ -201,6 +221,7 @@ const rootRouteChildren: RootRouteChildren = {
   ImagesRoute: ImagesRoute,
   LoginRoute: LoginRoute,
   NetworksRoute: NetworksRoute,
+  SearchRoute: SearchRoute,
   SettingsRoute: SettingsRoute,
   VolumesRoute: VolumesRoute,
   ContainersContainerIdLogsRoute: ContainersContainerIdLogsRoute,

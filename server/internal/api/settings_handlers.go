@@ -3,11 +3,13 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"net/http"
 	"net/url"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 
@@ -56,6 +58,22 @@ func (ar *APIRouter) GetSettings(w http.ResponseWriter, r *http.Request) {
 		})
 	}
 
+	envDokployNames := ar.manager.EnvDokployHostNames()
+	dokployHosts := make([]map[string]any, 0, len(cfg.DokployHosts))
+	for _, ch := range cfg.DokployHosts {
+		source := config.SourceFile
+		if envDokployNames[ch.HostName] {
+			source = config.SourceEnv
+		}
+		dokployHosts = append(dokployHosts, map[string]any{
+			"hostName": ch.HostName,
+			"apiURL":   ch.APIURL,
+			"apiToken": secretMask,
+			"serverId": ch.ServerID,
+			"source":   source,
+		})
+	}
+
 	authResp := map[string]any{
 		"source":  sources.Auth,
 		"enabled": false,
@@ -65,8 +83,8 @@ func (ar *APIRouter) GetSettings(w http.ResponseWriter, r *http.Request) {
 		authResp["enabled"] = svc != nil
 	} else if fc.Auth != nil {
 		authResp["enabled"] = fc.Auth.Enabled
-		authResp["adminUsername"] = fc.Auth.AdminUsername
 	}
+	authResp["oidc"] = oidcSettings(ar.manager.OIDC(), sources.OIDC)
 
 	// Log storage: each cap is overridden independently, so each carries its
 	// own source rather than one for the section.
@@ -75,8 +93,9 @@ func (ar *APIRouter) GetSettings(w http.ResponseWriter, r *http.Request) {
 
 	WriteJsonResponse(w, http.StatusOK, map[string]any{
 		"dockerHosts": map[string]any{
-			"source": sources.DockerHosts,
-			"hosts":  dockerHosts,
+			"source":   sources.DockerHosts,
+			"hosts":    dockerHosts,
+			"revision": config.HostsRevision(cfg.DockerHosts),
 		},
 		"logStore": map[string]any{
 			"enabled":              logStore.Enabled,
@@ -85,10 +104,18 @@ func (ar *APIRouter) GetSettings(w http.ResponseWriter, r *http.Request) {
 			"perContainerMBSource": logStoreSources.PerContainerMB,
 			"totalMB":              logStore.TotalMB,
 			"totalMBSource":        logStoreSources.TotalMB,
+			"removedDays":          logStore.RemovedDays,
+			"removedDaysSource":    logStoreSources.RemovedDays,
 		},
 		"coolifyHosts": map[string]any{
-			"source": sources.CoolifyHosts,
-			"hosts":  coolifyHosts,
+			"source":   sources.CoolifyHosts,
+			"hosts":    coolifyHosts,
+			"revision": config.HostsRevision(cfg.CoolifyHosts),
+		},
+		"dokployHosts": map[string]any{
+			"source":   sources.DokployHosts,
+			"hosts":    dokployHosts,
+			"revision": config.HostsRevision(cfg.DokployHosts),
 		},
 		"readOnly": map[string]any{
 			"source": sources.ReadOnly,
@@ -101,7 +128,8 @@ func (ar *APIRouter) GetSettings(w http.ResponseWriter, r *http.Request) {
 // UpdateDockerHosts handles PUT /api/v1/settings/docker-hosts.
 func (ar *APIRouter) UpdateDockerHosts(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		Hosts []config.DockerHost `json:"hosts"`
+		Hosts    []config.DockerHost `json:"hosts"`
+		Revision string              `json:"revision"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		http.Error(w, "invalid request body", http.StatusBadRequest)
@@ -131,7 +159,7 @@ func (ar *APIRouter) UpdateDockerHosts(w http.ResponseWriter, r *http.Request) {
 		seen[h.Name] = true
 	}
 
-	if err := ar.manager.UpdateDockerHosts(req.Hosts); err != nil {
+	if err := ar.manager.UpdateDockerHosts(req.Hosts, req.Revision); err != nil {
 		http.Error(w, err.Error(), settingsErrorStatus(err))
 		return
 	}
@@ -147,6 +175,7 @@ func (ar *APIRouter) UpdateCoolifyHosts(w http.ResponseWriter, r *http.Request) 
 			APIURL   string `json:"apiURL"`
 			APIToken string `json:"apiToken"`
 		} `json:"hosts"`
+		Revision string `json:"revision"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		http.Error(w, "invalid request body", http.StatusBadRequest)
@@ -198,7 +227,7 @@ func (ar *APIRouter) UpdateCoolifyHosts(w http.ResponseWriter, r *http.Request) 
 		})
 	}
 
-	if err := ar.manager.UpdateCoolifyHosts(hosts); err != nil {
+	if err := ar.manager.UpdateCoolifyHosts(hosts, req.Revision); err != nil {
 		http.Error(w, err.Error(), settingsErrorStatus(err))
 		return
 	}
@@ -228,6 +257,9 @@ func (ar *APIRouter) UpdateReadOnly(w http.ResponseWriter, r *http.Request) {
 // log database, but enough to keep a typo from requesting a petabyte.
 const maxLogStoreMB = 1024 * 1024
 
+// maxLogStoreRemovedDays bounds the removed-container window at ten years.
+const maxLogStoreRemovedDays = 3650
+
 // UpdateLogStorage handles PUT /api/v1/settings/log-storage. Every field is
 // optional; only the ones provided change. The janitor re-reads the caps on
 // each pass, so a new cap takes effect without a restart.
@@ -236,6 +268,7 @@ func (ar *APIRouter) UpdateLogStorage(w http.ResponseWriter, r *http.Request) {
 		Enabled        *bool `json:"enabled"`
 		PerContainerMB *int  `json:"perContainerMB"`
 		TotalMB        *int  `json:"totalMB"`
+		RemovedDays    *int  `json:"removedDays"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		http.Error(w, "invalid request body", http.StatusBadRequest)
@@ -253,6 +286,7 @@ func (ar *APIRouter) UpdateLogStorage(w http.ResponseWriter, r *http.Request) {
 		{req.Enabled != nil, sources.Enabled, "enabled is set via the LOG_STORE_ENABLED environment variable and cannot be changed from the UI"},
 		{req.PerContainerMB != nil, sources.PerContainerMB, "perContainerMB is set via the LOG_STORE_PER_CONTAINER_MB environment variable and cannot be changed from the UI"},
 		{req.TotalMB != nil, sources.TotalMB, "totalMB is set via the LOG_STORE_TOTAL_MB environment variable and cannot be changed from the UI"},
+		{req.RemovedDays != nil, sources.RemovedDays, "removedDays is set via the LOG_STORE_REMOVED_DAYS environment variable and cannot be changed from the UI"},
 	}
 	for _, f := range pinned {
 		if f.provided && f.source == config.SourceEnv {
@@ -270,6 +304,9 @@ func (ar *APIRouter) UpdateLogStorage(w http.ResponseWriter, r *http.Request) {
 	if req.TotalMB != nil {
 		effective.TotalMB = *req.TotalMB
 	}
+	if req.RemovedDays != nil {
+		effective.RemovedDays = *req.RemovedDays
+	}
 	if err := validateLogStoreCaps(effective); err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
@@ -284,6 +321,9 @@ func (ar *APIRouter) UpdateLogStorage(w http.ResponseWriter, r *http.Request) {
 		}
 		if req.TotalMB != nil {
 			current.TotalMB = req.TotalMB
+		}
+		if req.RemovedDays != nil {
+			current.RemovedDays = req.RemovedDays
 		}
 		return current, nil
 	})
@@ -308,10 +348,16 @@ func validateLogStoreCaps(cfg config.ResolvedLogStoreConfig) error {
 	if cfg.PerContainerMB > cfg.TotalMB {
 		return fmt.Errorf("perContainerMB (%d) cannot exceed totalMB (%d)", cfg.PerContainerMB, cfg.TotalMB)
 	}
+	if cfg.RemovedDays < 0 || cfg.RemovedDays > maxLogStoreRemovedDays {
+		return fmt.Errorf("removedDays must be between 0 and %d", maxLogStoreRemovedDays)
+	}
 	return nil
 }
 
-// UpdateAuth handles PUT /api/v1/settings/auth.
+// UpdateAuth handles PUT /api/v1/settings/auth, which turns auth on or off.
+// With adminUsername and newPassword, turning it on also makes that user an
+// admin with that password, creating it if needed: that is how the first
+// admin is set up. Other users are managed under /settings/users.
 func (ar *APIRouter) UpdateAuth(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Enabled       bool   `json:"enabled"`
@@ -323,47 +369,66 @@ func (ar *APIRouter) UpdateAuth(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if req.Enabled && req.AdminUsername == "" {
-		http.Error(w, "adminUsername is required when enabling auth", http.StatusBadRequest)
-		return
+	var hash string
+	if req.Enabled && req.NewPassword != "" {
+		if !usernameRegex.MatchString(req.AdminUsername) {
+			http.Error(w, "adminUsername must be 1-64 letters, digits, or . _ @ -, starting with a letter or digit", http.StatusBadRequest)
+			return
+		}
+		if err := validatePassword(req.NewPassword); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		// New passwords are stored as bcrypt hashes. Existing SHA256 hashes
+		// keep working (ValidateCredentials detects the format by prefix)
+		// until the password is next changed.
+		var err error
+		if hash, err = auth.HashPassword(req.NewPassword); err != nil {
+			http.Error(w, "failed to hash password", http.StatusInternalServerError)
+			return
+		}
 	}
 
 	err := ar.manager.UpdateAuth(func(authCfg *config.FileAuthConfig) (*config.FileAuthConfig, error) {
 		authCfg.Enabled = req.Enabled
+		if !req.Enabled {
+			return authCfg, nil
+		}
 
-		if req.Enabled {
-			authCfg.AdminUsername = req.AdminUsername
-
-			if authCfg.JWTSecret == "" {
-				secret, err := auth.GenerateRandomHex(32)
-				if err != nil {
-					return nil, fmt.Errorf("failed to generate JWT secret")
-				}
-				authCfg.JWTSecret = secret
+		if authCfg.JWTSecret == "" {
+			secret, err := auth.GenerateRandomHex(32)
+			if err != nil {
+				return nil, fmt.Errorf("failed to generate JWT secret")
 			}
+			authCfg.JWTSecret = secret
+		}
 
-			if req.NewPassword != "" {
-				// New passwords are stored as bcrypt hashes. Existing SHA256
-				// hashes keep working (ValidateCredentials detects the format
-				// by prefix) until the password is next changed.
-				hash, err := auth.HashPassword(req.NewPassword)
-				if err != nil {
-					return nil, fmt.Errorf("failed to hash password")
-				}
-				authCfg.AdminPasswordHash = hash
-				authCfg.AdminPasswordSalt = ""
-			}
+		// Older clients sent a new adminUsername alone to rename the admin.
+		// Renaming is gone, so refuse rather than appear to have done it.
+		if hash == "" && req.AdminUsername != "" &&
+			!slices.ContainsFunc(authCfg.Users, func(u config.User) bool { return u.Username == req.AdminUsername }) {
+			return nil, errAdminPasswordRequired
+		}
 
-			if authCfg.AdminPasswordHash == "" {
-				return nil, fmt.Errorf("newPassword is required when first enabling auth")
+		if hash != "" {
+			admin := config.User{Username: req.AdminUsername, PasswordHash: hash, Role: auth.RoleAdmin}
+			if i := slices.IndexFunc(authCfg.Users, func(u config.User) bool { return u.Username == req.AdminUsername }); i >= 0 {
+				admin.CreatedAt = authCfg.Users[i].CreatedAt
+				authCfg.Users[i] = admin
+			} else {
+				admin.CreatedAt = time.Now().UTC().Format(time.RFC3339)
+				authCfg.Users = append(authCfg.Users, admin)
 			}
 		}
 
+		if !slices.ContainsFunc(authCfg.Users, func(u config.User) bool { return u.Role == auth.RoleAdmin }) {
+			return nil, errFirstAdminRequired
+		}
 		return authCfg, nil
 	})
 
 	if err != nil {
-		http.Error(w, err.Error(), settingsErrorStatus(err))
+		http.Error(w, err.Error(), userErrorStatus(err))
 		return
 	}
 
@@ -498,7 +563,7 @@ func (ar *APIRouter) TestCoolifyHost(w http.ResponseWriter, r *http.Request) {
 // settingsErrorStatus maps manager errors to appropriate HTTP status codes.
 // Env-override errors are 409 Conflict, everything else is 500.
 func settingsErrorStatus(err error) int {
-	if strings.Contains(err.Error(), "environment variable") {
+	if errors.Is(err, config.ErrStaleRevision) || strings.Contains(err.Error(), "environment variable") {
 		return http.StatusConflict
 	}
 	return http.StatusInternalServerError

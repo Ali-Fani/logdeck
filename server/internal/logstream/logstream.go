@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/AmoabaKelvin/logdeck/internal/docker"
+	"github.com/AmoabaKelvin/logdeck/internal/health"
 	"github.com/AmoabaKelvin/logdeck/internal/models"
 )
 
@@ -58,14 +59,6 @@ type ContainerSpec struct {
 	Projects   []string // compose projects
 }
 
-// Docker Compose and recent podman-compose both set the com.docker label;
-// older podman-compose releases only set the io.podman one. Mirrors the
-// unexported helper in internal/docker/compose.go.
-var composeProjectLabels = []string{
-	"com.docker.compose.project",
-	"io.podman.compose.project",
-}
-
 // Matches reports whether a container (identified by host, name without the
 // leading "/", and labels) is selected by the spec. Hosts are ANDed with the
 // container/project dimension, which is an OR between exact names and compose
@@ -81,10 +74,8 @@ func (s ContainerSpec) Matches(host, name string, labels map[string]string) bool
 		return true
 	}
 	for _, project := range s.Projects {
-		for _, label := range composeProjectLabels {
-			if labels[label] == project {
-				return true
-			}
+		if docker.InComposeProject(labels, project) {
+			return true
 		}
 	}
 	return false
@@ -128,6 +119,9 @@ type Hub struct {
 	retryBaseDelay time.Duration
 	retryMaxDelay  time.Duration
 
+	// health records host listings and tail outcomes; nil records nothing.
+	health *health.Tracker
+
 	// State below is owned exclusively by the run loop goroutine.
 	runCtx       context.Context
 	subs         map[*subscription]struct{}
@@ -140,9 +134,11 @@ type Hub struct {
 }
 
 // New creates a hub that tails containers through the provider's current
-// Docker client set.
-func New(provider DockerProvider) *Hub {
-	return newHub(func() engineClient { return dockerAdapter{c: provider.Docker()} })
+// Docker client set, recording what it observes into tracker.
+func New(provider DockerProvider, tracker *health.Tracker) *Hub {
+	h := newHub(func() engineClient { return dockerAdapter{c: provider.Docker()} })
+	h.health = tracker
+	return h
 }
 
 // newHub builds a hub over an arbitrary client source; tests inject fakes
@@ -362,12 +358,19 @@ func (h *Hub) handleEvent(ev docker.EngineEvent) {
 				delete(sub.tails, key)
 			}
 			if !sub.spec.Matches(ev.Host, name, ev.Labels) {
+				// Events lack the pod stack label that listing fills in.
+				if len(sub.spec.Projects) > 0 {
+					h.requestList()
+				}
 				continue
 			}
 			h.spawnTail(sub, key, name, ev.Labels)
 		}
 	case "die", "destroy":
 		key := containerKey{host: ev.Host, id: ev.ContainerID}
+		if base == "destroy" {
+			h.health.ContainerRemoved(key.host, key.id)
+		}
 		for sub := range h.subs {
 			if current, ok := sub.tails[key]; ok {
 				current.draining.Store(true)
@@ -394,7 +397,9 @@ func (h *Hub) cancelTails(key containerKey) {
 
 // handleList converges tails against a fresh container snapshot. Hosts that
 // failed to list keep their existing tails untouched: a genuinely dead host's
-// tails exit on their own and are retried by the next resync.
+// tails exit on their own and are retried by the next resync. Hosts missing
+// from both the snapshot and the errors were removed from the config, so
+// their tails stop.
 func (h *Hub) handleList(res listResult) {
 	h.listInFlight = false
 	defer func() {
@@ -415,8 +420,11 @@ func (h *Hub) handleList(res listResult) {
 		log.Printf("logstream: container listing failed: %v", res.err)
 		return
 	}
+	h.health.ObserveListing(res.snapshot, res.hostErrs)
+	failedHosts := make(map[string]bool, len(res.hostErrs))
 	for _, hostErr := range res.hostErrs {
 		log.Printf("logstream: listing containers on host %s failed: %v", hostErr.HostName, hostErr.Err)
+		failedHosts[hostErr.HostName] = true
 	}
 
 	type containerMeta struct {
@@ -440,18 +448,20 @@ func (h *Hub) handleList(res listResult) {
 	}
 
 	for sub := range h.subs {
-		// Cancel tails whose host listed successfully but whose container is
-		// no longer running (or no longer matches, e.g. after a rename).
+		// Cancel tails whose container is no longer running (or no longer
+		// matches, e.g. after a rename), or whose host is gone.
 		for key, t := range sub.tails {
-			if !listedHosts[key.host] {
+			if failedHosts[key.host] {
 				continue
 			}
 			if meta, ok := running[key]; ok && sub.spec.Matches(key.host, meta.name, meta.labels) {
 				continue
 			}
-			sub.requestRecovery(RecoveryHint{
-				Host: key.host, ContainerID: key.id,
-			})
+			if listedHosts[key.host] {
+				sub.requestRecovery(RecoveryHint{
+					Host: key.host, ContainerID: key.id,
+				})
+			}
 			t.cancel()
 			delete(sub.tails, key)
 		}

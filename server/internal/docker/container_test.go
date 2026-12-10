@@ -5,9 +5,12 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/docker/docker/api/types/container"
+	"github.com/docker/docker/api/types/mount"
 	"github.com/docker/docker/api/types/network"
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
 )
@@ -67,7 +70,7 @@ func testInspectResponse(running bool) container.InspectResponse {
 	}
 }
 
-func TestRecreateContainerWithEnv(t *testing.T) {
+func TestRecreateContainer(t *testing.T) {
 	const tempName = "web-logdeck-old-abcdef123456"
 
 	tests := []struct {
@@ -167,12 +170,12 @@ func TestRecreateContainerWithEnv(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			id, err := recreateContainerWithEnv(context.Background(), tt.api, testInspectResponse(tt.running), []string{"A=2"})
+			id, err := recreateContainer(context.Background(), tt.api, testInspectResponse(tt.running), &container.Config{Env: []string{"A=2"}})
 			if (err != nil) != tt.wantErr {
-				t.Fatalf("recreateContainerWithEnv() error = %v, wantErr %t", err, tt.wantErr)
+				t.Fatalf("recreateContainer() error = %v, wantErr %t", err, tt.wantErr)
 			}
 			if id != tt.wantID {
-				t.Fatalf("recreateContainerWithEnv() id = %q, want %q", id, tt.wantID)
+				t.Fatalf("recreateContainer() id = %q, want %q", id, tt.wantID)
 			}
 			if !reflect.DeepEqual(tt.api.calls, tt.wantCalls) {
 				t.Fatalf("call sequence mismatch:\ngot:  %v\nwant: %v", tt.api.calls, tt.wantCalls)
@@ -188,7 +191,7 @@ func TestRecreateContainerWithEnv(t *testing.T) {
 // create rejects a host config carrying both ("NanoCpus conflicts with
 // CpuPeriod and CpuQuota"), which broke every env edit on a container whose CPU
 // limit had been set. The replacement must carry the quota/period pair alone.
-func TestRecreateContainerWithEnvDropsConflictingNanoCpus(t *testing.T) {
+func TestRecreateContainerDropsConflictingNanoCpus(t *testing.T) {
 	inspect := testInspectResponse(true)
 	inspect.HostConfig = &container.HostConfig{
 		Resources: container.Resources{
@@ -200,8 +203,8 @@ func TestRecreateContainerWithEnvDropsConflictingNanoCpus(t *testing.T) {
 	}
 
 	api := &fakeRecreateAPI{}
-	if _, err := recreateContainerWithEnv(context.Background(), api, inspect, []string{"A=2"}); err != nil {
-		t.Fatalf("recreateContainerWithEnv() error = %v", err)
+	if _, err := recreateContainer(context.Background(), api, inspect, &container.Config{Env: []string{"A=2"}}); err != nil {
+		t.Fatalf("recreateContainer() error = %v", err)
 	}
 
 	got := api.lastCreateHostConfig
@@ -225,17 +228,92 @@ func TestRecreateContainerWithEnvDropsConflictingNanoCpus(t *testing.T) {
 
 // A Docker container sets only NanoCpus, with no quota/period; that limit must
 // be left alone.
-func TestRecreateContainerWithEnvKeepsNanoCpusWhenUnambiguous(t *testing.T) {
+func TestRecreateContainerKeepsNanoCpusWhenUnambiguous(t *testing.T) {
 	inspect := testInspectResponse(true)
 	inspect.HostConfig = &container.HostConfig{
 		Resources: container.Resources{NanoCPUs: 1000000000},
 	}
 
 	api := &fakeRecreateAPI{}
-	if _, err := recreateContainerWithEnv(context.Background(), api, inspect, []string{"A=2"}); err != nil {
-		t.Fatalf("recreateContainerWithEnv() error = %v", err)
+	if _, err := recreateContainer(context.Background(), api, inspect, &container.Config{Env: []string{"A=2"}}); err != nil {
+		t.Fatalf("recreateContainer() error = %v", err)
 	}
 	if api.lastCreateHostConfig.NanoCPUs != 1000000000 {
 		t.Errorf("NanoCpus = %d, want 1000000000 preserved", api.lastCreateHostConfig.NanoCPUs)
+	}
+}
+
+func TestRecreateContainerKeepsAnonymousVolumes(t *testing.T) {
+	inspect := testInspectResponse(true)
+	inspect.HostConfig = &container.HostConfig{
+		Binds: []string{"data:/named"},
+		Mounts: []mount.Mount{
+			{Type: mount.TypeVolume, Source: "cache", Target: "/cache"},
+			{Type: mount.TypeVolume, Target: "/compose-anon"},
+		},
+	}
+	inspect.Mounts = []container.MountPoint{
+		{Type: mount.TypeVolume, Name: "data", Destination: "/named", RW: true},
+		{Type: mount.TypeVolume, Name: "cache", Destination: "/cache", RW: true},
+		{Type: mount.TypeVolume, Name: "3f9a1c", Destination: "/var/lib/postgresql/data", RW: true},
+		{Type: mount.TypeVolume, Name: "77b2e0", Destination: "/compose-anon", RW: true},
+		{Type: mount.TypeBind, Source: "/etc/hosts", Destination: "/etc/hosts"},
+	}
+
+	api := &fakeRecreateAPI{}
+	if _, err := recreateContainer(context.Background(), api, inspect, &container.Config{Env: []string{"A=2"}}); err != nil {
+		t.Fatalf("recreateContainer() error = %v", err)
+	}
+
+	want := []mount.Mount{
+		{Type: mount.TypeVolume, Source: "cache", Target: "/cache"},
+		{Type: mount.TypeVolume, Source: "77b2e0", Target: "/compose-anon"},
+		{Type: mount.TypeVolume, Source: "3f9a1c", Target: "/var/lib/postgresql/data"},
+	}
+	if got := api.lastCreateHostConfig.Mounts; !reflect.DeepEqual(got, want) {
+		t.Errorf("Mounts = %+v, want %+v", got, want)
+	}
+	if inspect.HostConfig.Mounts[1].Source != "" {
+		t.Error("recreate mutated the caller's HostConfig")
+	}
+}
+
+func TestCheckNotSystemdManaged(t *testing.T) {
+	tests := []struct {
+		name    string
+		labels  map[string]string
+		wantErr bool
+	}{
+		{"quadlet unit", map[string]string{"PODMAN_SYSTEMD_UNIT": "web.service"}, true},
+		{"podman-compose stamp", map[string]string{"PODMAN_SYSTEMD_UNIT": "podman-compose@demo.service"}, false},
+		{"no unit", nil, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if err := checkNotSystemdManaged(tt.labels, "stop"); (err != nil) != tt.wantErr {
+				t.Errorf("checkNotSystemdManaged(%v) = %v, wantErr %v", tt.labels, err, tt.wantErr)
+			}
+		})
+	}
+
+	err := checkNotSystemdManaged(map[string]string{"PODMAN_SYSTEMD_UNIT": "web.service"}, "edit")
+	if err == nil || !strings.Contains(err.Error(), "Quadlet file") {
+		t.Errorf("edit refusal should point at the Quadlet file, got %v", err)
+	}
+}
+
+func TestStoppedByUserRemembersLogDeckStops(t *testing.T) {
+	c := &MultiHostClient{}
+	c.stops.Store("h|c1", time.Now())
+	c.stops.Store("h|c2", time.Now().Add(-time.Minute))
+
+	if !c.StoppedByUser(context.Background(), "h", "c1") {
+		t.Error("a stop LogDeck just made should count as a user stop")
+	}
+	if c.StoppedByUser(context.Background(), "h", "c1") {
+		t.Error("the mark should be used once")
+	}
+	if c.StoppedByUser(context.Background(), "h", "c2") {
+		t.Error("an old mark should not hide a later crash")
 	}
 }

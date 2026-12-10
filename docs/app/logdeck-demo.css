@@ -1,7 +1,7 @@
 @import url("https://fonts.googleapis.com/css2?family=Funnel+Display:wght@300..800&display=swap");
-@import url("https://fonts.googleapis.com/css2?family=Google+Sans+Code:ital,wght@0,300..800;1,300..800&display=swap");
+@import url("https://fonts.googleapis.com/css2?family=Google+Sans+Code:wght@300..700&display=swap");
 
-body.logdeck-demo-page {
+.logdeck-demo-root {
   font-family:
     "Funnel Display",
     -apple-system,
@@ -40,7 +40,7 @@ body.logdeck-demo-page {
   color: var(--foreground);
 }
 
-.dark body.logdeck-demo-page {
+.logdeck-demo-root.dark {
   --background: oklch(0.141 0.005 285.823);
   --foreground: oklch(0.985 0 0);
   --card: oklch(0.141 0.005 285.823);
@@ -62,8 +62,12 @@ body.logdeck-demo-page {
   --ring: oklch(0.442 0.017 285.786);
 }
 
-.logdeck-demo-root {
-  font-family: inherit;
+/* One knob for how wide the app runs on large displays; mirrors the
+   frontend's app-width utility. */
+.logdeck-demo-root .app-width {
+  margin-inline: auto;
+  width: 100%;
+  max-width: 96rem;
 }
 
 .logdeck-demo-root .logdeck-demo-code {
@@ -120,13 +124,8 @@ body.logdeck-demo-page {
   }
 }
 
-body.logdeck-demo-page .font-mono {
+.logdeck-demo-root .font-mono {
   font-family:
-    "Google Sans Code",
-    "PT Mono",
-    Menlo,
-    Monaco,
-    Consolas,
-    "Courier New",
+    "Google Sans Code", "PT Mono", Menlo, Monaco, Consolas, "Courier New",
     monospace;
 }

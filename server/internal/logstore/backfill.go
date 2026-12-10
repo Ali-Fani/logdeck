@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/AmoabaKelvin/logdeck/internal/docker"
 	"github.com/AmoabaKelvin/logdeck/internal/models"
 )
 
@@ -27,18 +28,6 @@ type backfillResult struct {
 	key      genKey
 	err      error
 	excluded bool
-}
-
-// unreadableDriverErr reports whether the engine cannot read this container's
-// logs at all — a logging driver without a read API (awslogs, syslog, none,
-// ...). Such a generation is excluded permanently instead of being retried.
-func unreadableDriverErr(err error) bool {
-	if err == nil {
-		return false
-	}
-	msg := strings.ToLower(err.Error())
-	return strings.Contains(msg, "does not support reading") || // Docker
-		strings.Contains(msg, "cannot read logs") // Podman
 }
 
 // backfill re-reads one generation's engine logs from its watermark (or from
@@ -69,7 +58,7 @@ func (s *Store) backfill(ctx context.Context, engine Engine, info models.Contain
 	}
 
 	name := containerName(info)
-	project := composeProject(info.Labels)
+	project := docker.ComposeProject(info.Labels)
 	opts := models.LogOptions{
 		Follow:     false,
 		Timestamps: true,
@@ -79,23 +68,29 @@ func (s *Store) backfill(ctx context.Context, engine Engine, info models.Contain
 		ShowStderr: true,
 	}
 
+	var throughNS int64
 	tailErr := engine.TailContainerLogs(ctx, key.host, key.id, opts, func(entry models.LogEntry) {
+		l := lineFromEntry(entry)
+		throughNS = max(throughNS, l.tsNS)
 		s.send(ctx, ingestMsg{
 			kind:    msgLine,
 			key:     key,
 			name:    name,
 			project: project,
-			line:    lineFromEntry(entry),
+			line:    l,
 		})
 	})
 
-	excluded := unreadableDriverErr(tailErr)
+	// A logging driver without a read API excludes the generation permanently
+	// instead of being retried.
+	excluded := docker.UnreadableLogs(tailErr)
 	done := ingestMsg{
 		kind:     msgDone,
 		key:      key,
 		name:     name,
 		project:  project,
 		complete: tailErr == nil,
+		through:  throughNS,
 	}
 	if excluded {
 		done.reason = tailErr.Error()

@@ -3,19 +3,27 @@ package main
 import (
 	"context"
 	"log"
+	"net"
 	"net/http"
+	_ "net/http/pprof"
+	"os"
 	"os/signal"
 	"syscall"
 	"time"
 
 	"github.com/AmoabaKelvin/logdeck/internal/alerts"
 	"github.com/AmoabaKelvin/logdeck/internal/api"
+	"github.com/AmoabaKelvin/logdeck/internal/audit"
 	"github.com/AmoabaKelvin/logdeck/internal/auth"
+	"github.com/AmoabaKelvin/logdeck/internal/backup"
 	"github.com/AmoabaKelvin/logdeck/internal/config"
 	"github.com/AmoabaKelvin/logdeck/internal/coolify"
 	"github.com/AmoabaKelvin/logdeck/internal/docker"
+	"github.com/AmoabaKelvin/logdeck/internal/dokploy"
+	"github.com/AmoabaKelvin/logdeck/internal/health"
 	"github.com/AmoabaKelvin/logdeck/internal/logstore"
 	"github.com/AmoabaKelvin/logdeck/internal/logstream"
+	"github.com/AmoabaKelvin/logdeck/internal/redact"
 	"github.com/AmoabaKelvin/logdeck/internal/services"
 	"github.com/AmoabaKelvin/logdeck/internal/system"
 )
@@ -27,6 +35,14 @@ var version = "dev"
 func main() {
 	system.Init()
 
+	// A restore confirmed in Settings is applied here, before anything has
+	// opened the files it replaces.
+	if prev, err := backup.ApplyPending(config.FilePath()); err != nil {
+		log.Printf("Restoring the backup FAILED, starting with the existing data: %v", err)
+	} else if prev != "" {
+		log.Printf("Restored the backup; the previous data was moved to %s", prev)
+	}
+
 	manager := config.NewManager()
 	cfg := manager.Config()
 
@@ -36,21 +52,21 @@ func main() {
 	}
 
 	// Auth: env-based first, then file-based fallback.
-	authService, err := auth.NewService()
+	authService, err := auth.NewService(manager.FileConfigSnapshot().Auth, manager.OIDC())
 	if err != nil {
 		log.Fatalf("Failed to initialize auth service: %v\nPlease ensure ALL auth environment variables are set: JWT_SECRET, ADMIN_USERNAME, and ADMIN_PASSWORD.", err)
-	}
-	if authService == nil {
-		fc := manager.FileConfigSnapshot()
-		if fc.Auth != nil && fc.Auth.Enabled {
-			authService = auth.NewServiceFromFileConfig(fc.Auth)
-		}
 	}
 
 	if authService == nil {
 		log.Println("Authentication is DISABLED")
+		if manager.OIDC() != nil {
+			log.Println("OIDC sign-in is configured but has no effect while authentication is disabled")
+		}
 	} else {
 		log.Println("Authentication is ENABLED")
+		if authService.OIDCEnabled() {
+			log.Println("OIDC sign-in is ENABLED")
+		}
 	}
 
 	// Losing the data directory loses the config, the stored logs, and the alert
@@ -63,6 +79,18 @@ func main() {
 		log.Println("READ-ONLY MODE is ENABLED")
 	}
 
+	// Redaction is active before any log is read. The settings API rejects
+	// invalid rules, so one here was edited into the file by hand; starting
+	// without it would store and serve the logs it was meant to hide.
+	redaction, err := redact.Compile(manager.Redaction())
+	if err != nil {
+		log.Fatalf("Invalid log redaction settings in %s: %v", manager.ConfigFilePath(), err)
+	}
+	redact.Activate(redaction)
+	if redaction != nil {
+		log.Println("Log redaction is ENABLED")
+	}
+
 	coolifyClient := coolify.NewMultiClient(cfg.CoolifyHosts)
 	if coolifyClient != nil {
 		log.Printf("Coolify integration is ENABLED (%d host configs)", len(cfg.CoolifyHosts))
@@ -72,8 +100,11 @@ func main() {
 
 	registry := services.NewRegistry(multiHostClient, coolifyClient, authService, cfg)
 
-	logHub := logstream.New(registry)
-	alertEngine := alerts.NewEngine(registry, manager, logHub)
+	// collection records what the hub and the store observe, for the health
+	// endpoints and collection alerts.
+	collection := health.NewTracker()
+	logHub := logstream.New(registry, collection)
+	alertEngine := alerts.NewEngine(registry, manager, logHub, collection)
 	// logStore is nil when persistence is disabled or its database is
 	// unusable; every consumer must treat that as "no stored logs".
 	logStore := logstore.OpenFromConfig(manager)
@@ -99,17 +130,23 @@ func main() {
 		}
 
 		registry.SwapCoolify(coolify.NewMultiClient(newCfg.CoolifyHosts))
+		registry.SwapDokploy(dokploy.NewMultiClient(newCfg.DokployHosts))
 
-		// Recreate auth service from file config (env-based auth is immutable).
-		fc := manager.FileConfigSnapshot()
-		if manager.Sources().Auth == config.SourceFile && fc.Auth != nil {
-			registry.SwapAuth(auth.NewServiceFromFileConfig(fc.Auth))
+		// Recreate the auth service: users and OIDC settings come from the
+		// file even when env vars configure auth. The env was valid at
+		// startup and cannot change, so building it again cannot fail.
+		if svc, err := auth.NewService(manager.FileConfigSnapshot().Auth, manager.OIDC()); err != nil {
+			log.Printf("Warning: failed to rebuild auth after config change: %v", err)
+		} else {
+			registry.SwapAuth(svc)
 		}
 
 		log.Println("Configuration reloaded successfully")
 	})
 
-	apiRouter := api.NewRouter(registry, manager, alertEngine, logStore, version)
+	auditLog := audit.Open(audit.Path(manager.ConfigFilePath()))
+	backups := backup.NewService(manager, alertEngine.AllHistory, auditLog.Entries, logStore, version)
+	apiRouter := api.NewRouter(registry, manager, alertEngine, logStore, collection, backups, auditLog, version)
 
 	// No WriteTimeout/IdleTimeout: log streaming and terminal WebSockets are
 	// long-lived connections and would be killed by them. ReadTimeout only
@@ -124,6 +161,9 @@ func main() {
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
+	// Request contexts end with ctx, so open log and event streams close on
+	// shutdown instead of holding it until Docker kills the process.
+	server.BaseContext = func(net.Listener) context.Context { return ctx }
 	// Once the first signal starts the graceful shutdown, restore default
 	// signal handling so a second Ctrl-C terminates the process immediately.
 	go func() {
@@ -133,8 +173,20 @@ func main() {
 
 	go logHub.Run(ctx)
 	alertEngine.Start(ctx)
+	backups.Start(ctx)
 	if logStore != nil {
-		logStore.Start(ctx, logHub, registry)
+		logStore.Start(ctx, logHub, registry, collection)
+	}
+
+	// PPROF_ADDR=127.0.0.1:6060 exposes Go runtime profiles (heap, goroutines)
+	// on a separate listener. Off unless set. The profiles are unauthenticated,
+	// so anything but a loopback address is refused.
+	if addr := os.Getenv("PPROF_ADDR"); addr != "" {
+		if host, _, err := net.SplitHostPort(addr); err != nil || !net.ParseIP(host).IsLoopback() {
+			log.Printf("PPROF_ADDR %q ignored: profiles are unauthenticated, bind to a loopback address such as 127.0.0.1:6060", addr)
+		} else {
+			go func() { log.Printf("pprof: %v", http.ListenAndServe(addr, nil)) }()
+		}
 	}
 
 	go func() {
@@ -153,11 +205,12 @@ func main() {
 		log.Printf("Graceful shutdown failed: %v", err)
 	}
 
-	// Drain the alerting engine and the shared log tails after the server has
-	// stopped accepting requests. The log store drains last: it feeds off the
+	// Drain the alerting engine, the shared log tails and the audit log after
+	// the server has stopped accepting requests. The log store drains last: it feeds off the
 	// hub, so its final batch can only be complete once the hub has stopped.
 	alertEngine.Wait()
 	logHub.Wait()
+	auditLog.Close()
 	if logStore != nil {
 		logStore.Wait()
 		if err := logStore.Close(); err != nil {

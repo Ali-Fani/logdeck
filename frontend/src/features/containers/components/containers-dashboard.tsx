@@ -1,10 +1,11 @@
 import { useQueryClient } from "@tanstack/react-query";
-import { useEffect, useMemo, useState } from "react";
-import { toast } from "sonner";
+import { Link } from "@tanstack/react-router";
+import { useCallback, useEffect, useMemo, useState } from "react";
 
-import { ResourceNav } from "@/features/resources/components/resource-nav";
 import type { GetContainersResponse } from "../api/get-containers";
 import { useContainerActions } from "../hooks/use-container-actions";
+import { useCollapsedGroups } from "../hooks/use-collapsed-groups";
+import { useCollectionHealth } from "../hooks/use-collection-health";
 import { useContainerStats } from "../hooks/use-container-stats";
 import { useContainersDashboardUrlState } from "../hooks/use-containers-dashboard-url-state";
 import { useDeleteHistoryContainer } from "../hooks/use-delete-history-container";
@@ -14,24 +15,31 @@ import { useHostsStats } from "../hooks/use-hosts-stats";
 import { useLiveContainersQuery } from "../hooks/use-live-containers-query";
 import { useSystemUsageHistory } from "../hooks/use-stats-history";
 import { useSystemStats } from "../hooks/use-system-stats";
-import type { ContainerInfo } from "../types";
+import { useTableColumns } from "../hooks/use-table-columns";
+import type { ContainerInfo, ContainerStatsMap } from "../types";
+import { collectionProblems } from "./collection-health";
 import { ConfirmActionDialog } from "./confirm-action-dialog";
 import {
 	countContainerStates,
+	DEFAULT_STATE_FILTER,
 	getContainerUrlIdentifier,
 	groupByCompose,
 	REMOVED_STATE,
 	selectVisibleContainers,
+	sortContainers,
 	synthesizeRemovedContainers,
 } from "./container-utils";
 import { ContainersLogsSheet } from "./containers-logs-sheet";
 import { ContainersPagination } from "./containers-pagination";
-import { ContainersStateSummary } from "./containers-state-summary";
-import { ContainersSummaryCards } from "./containers-summary-cards";
 import { ContainersTable } from "./containers-table";
 import { ContainersToolbar } from "./containers-toolbar";
+import { DashboardHeader } from "./dashboard-header";
 import type { PurgeHistoryTarget } from "./purge-history-dialog";
 import { PurgeHistoryDialog } from "./purge-history-dialog";
+
+// A stable fallback, so memos keyed on the list don't rerun while it loads.
+const NO_CONTAINERS: ContainerInfo[] = [];
+const NO_STATS: ContainerStatsMap = {};
 
 export function ContainersDashboard() {
 	const queryClient = useQueryClient();
@@ -41,11 +49,16 @@ export function ContainersDashboard() {
 	const systemHistory = useSystemUsageHistory(systemStats?.usage);
 	const { statsMap, statsHistory } = useContainerStats();
 
-	const containers = data?.containers ?? [];
+	const containers = data?.containers ?? NO_CONTAINERS;
 	const isReadOnly = data?.readOnly ?? false;
 	const hosts = data?.hosts ?? [];
 	const hostErrors = data?.hostErrors ?? [];
 	const { data: hostsStatsData } = useHostsStats(hosts.length > 1);
+	const { data: collectionHealth } = useCollectionHealth();
+	const collectionIssues = useMemo(
+		() => collectionProblems(collectionHealth, { includeHosts: false }),
+		[collectionHealth],
+	);
 
 	// Containers that were removed but still have stored logs show up as an extra
 	// dashboard state. Without log persistence there is nothing to synthesize.
@@ -60,28 +73,6 @@ export function ContainersDashboard() {
 		[isHistoryEnabled, storedContainers, containers],
 	);
 
-	useEffect(() => {
-		for (const he of hostErrors) {
-			toast.warning(`Could not reach host "${he.host}"`, {
-				id: `host-error-${he.host}`,
-				description:
-					he.message || "Containers from this host could not be loaded.",
-				duration: 8000,
-			});
-		}
-	}, [hostErrors]);
-
-	const hostInfo = {
-		hostname: systemStats?.hostInfo.hostname ?? "Loading...",
-		os: systemStats?.hostInfo.platform ?? "Unknown",
-		kernel: systemStats?.hostInfo.kernelVersion ?? "Unknown",
-	};
-
-	const systemUsage = {
-		cpu: Math.round(systemStats?.usage.cpuPercent ?? 0),
-		memory: Math.round(systemStats?.usage.memoryPercent ?? 0),
-	};
-
 	const {
 		searchTerm,
 		setSearchTerm,
@@ -89,8 +80,9 @@ export function ContainersDashboard() {
 		setStateFilter,
 		hostFilter,
 		setHostFilter,
+		sortKey,
 		sortDirection,
-		setSortDirection,
+		setSort,
 		groupBy,
 		setGroupBy,
 		dateRange,
@@ -101,6 +93,9 @@ export function ContainersDashboard() {
 		page,
 		setPage,
 	} = useContainersDashboardUrlState();
+	const { hiddenColumns, toggleColumn } = useTableColumns();
+	const { collapsedGroups, toggleGroup, setCollapsedGroups } =
+		useCollapsedGroups();
 	const [selectedContainer, setSelectedContainer] =
 		useState<ContainerInfo | null>(null);
 	const [isLogsSheetOpen, setIsLogsSheetOpen] = useState(false);
@@ -158,18 +153,9 @@ export function ContainersDashboard() {
 		};
 	}, [searchTerm, hostFilter, dateRange, stateFilter]);
 
-	const availableStates = useMemo(() => {
-		const unique = new Set<string>();
-		containers.forEach((container) => {
-			if (container.state) {
-				unique.add(container.state.toLowerCase());
-			}
-		});
-		if (removedContainers.length > 0) {
-			unique.add(REMOVED_STATE);
-		}
-		return Array.from(unique).sort();
-	}, [containers, removedContainers]);
+	// Keeps non-usage sorts from re-running on every stats tick.
+	const sortStats =
+		sortKey === "cpu" || sortKey === "memory" ? statsMap : NO_STATS;
 
 	const filteredContainers = useMemo(() => {
 		const filtered = selectVisibleContainers(
@@ -180,15 +166,15 @@ export function ContainersDashboard() {
 			matchesFilters(container, { includeStateFilter: true }),
 		);
 
-		return filtered.sort((a, b) =>
-			sortDirection === "desc" ? b.created - a.created : a.created - b.created,
-		);
+		return sortContainers(filtered, sortKey, sortDirection, sortStats);
 	}, [
 		containers,
 		removedContainers,
 		stateFilter,
 		matchesFilters,
+		sortKey,
 		sortDirection,
+		sortStats,
 	]);
 
 	const totalPages =
@@ -212,12 +198,13 @@ export function ContainersDashboard() {
 		return filteredContainers.slice(offset, offset + pageSize);
 	}, [filteredContainers, page, pageSize]);
 
+	// Groups span the whole list: paging would split a project across pages.
 	const groupedItems = useMemo(() => {
 		if (groupBy !== "compose") {
 			return null;
 		}
-		return groupByCompose(pageItems);
-	}, [pageItems, groupBy]);
+		return groupByCompose(filteredContainers);
+	}, [filteredContainers, groupBy]);
 
 	// Filter by host, search, and date - but NOT by state filter
 	// This way state counts reflect the current host selection
@@ -228,6 +215,30 @@ export function ContainersDashboard() {
 			),
 		[containers, removedContainers, matchesFilters],
 	);
+
+	// Grouping is a view preference, not a filter: it never hides a row.
+	const hasActiveFilters =
+		searchTerm.trim() !== "" ||
+		stateFilter !== DEFAULT_STATE_FILTER ||
+		hostFilter !== "all" ||
+		dateRange !== undefined;
+
+	const clearFilters = useCallback(() => {
+		setSearchTerm("");
+		setStateFilter(DEFAULT_STATE_FILTER);
+		setHostFilter("all");
+		clearDateRange();
+	}, [setSearchTerm, setStateFilter, setHostFilter, clearDateRange]);
+
+	// Read the open container from the live list so a crash or restart shows
+	// in the sheet. A removed one keeps its last known state.
+	const sheetContainer =
+		(selectedContainer &&
+			containers.find(
+				(c) =>
+					c.id === selectedContainer.id && c.host === selectedContainer.host,
+			)) ??
+		selectedContainer;
 
 	const handleViewLogs = (container: ContainerInfo) => {
 		setSelectedContainer(container);
@@ -268,89 +279,152 @@ export function ContainersDashboard() {
 	};
 
 	return (
-		<div className="w-full space-y-8">
-			<ResourceNav />
-			<ContainersSummaryCards
+		<div className="w-full">
+			<DashboardHeader
 				totalContainers={containers.length}
-				hostInfo={hostInfo}
-				systemUsage={systemUsage}
-				hostsStats={hostsStatsData?.hosts}
+				hostname={systemStats?.hostInfo.hostname ?? "this host"}
+				platform={systemStats?.hostInfo.platform ?? "unknown"}
+				kernel={systemStats?.hostInfo.kernelVersion ?? ""}
+				cpuPercent={Math.round(systemStats?.usage.cpuPercent ?? 0)}
+				memoryPercent={Math.round(systemStats?.usage.memoryPercent ?? 0)}
 				systemHistory={systemHistory}
+				hostsStats={hostsStatsData?.hosts}
 			/>
 
-			<section className="space-y-4">
+			{hostErrors.length > 0 && (
+				<div className="mt-6 rounded-lg border border-amber-500/40 bg-amber-500/5 px-4 py-3">
+					<p className="text-base font-medium sm:text-sm">
+						{hostErrors.length === 1
+							? "A host could not be reached"
+							: `${hostErrors.length} hosts could not be reached`}
+					</p>
+					{hostErrors.map((hostError) => (
+						<p
+							key={hostError.host}
+							className="mt-1 text-base text-muted-foreground sm:text-sm"
+						>
+							<span className="font-mono">{hostError.host}</span> —{" "}
+							{hostError.message ||
+								"Containers from this host could not be loaded."}
+						</p>
+					))}
+				</div>
+			)}
+
+			{/* Unreachable hosts already have the banner above. */}
+			{collectionIssues.length > 0 && (
+				<div className="mt-6 rounded-lg border border-amber-500/40 bg-amber-500/5 px-4 py-3">
+					<p className="text-base font-medium sm:text-sm">
+						Log collection is degraded
+					</p>
+					{collectionIssues.map((issue) => (
+						<p
+							key={issue}
+							className="mt-1 text-base text-muted-foreground sm:text-sm"
+						>
+							{issue}
+						</p>
+					))}
+					<p className="mt-1 text-base text-muted-foreground sm:text-sm">
+						Details are under{" "}
+						<Link
+							to="/settings"
+							className="underline underline-offset-4 hover:text-foreground"
+						>
+							Settings
+						</Link>{" "}
+						→ Collection health.
+					</p>
+				</div>
+			)}
+
+			<section className="mt-8">
 				<ContainersToolbar
 					searchTerm={searchTerm}
 					onSearchChange={setSearchTerm}
-					stateFilter={stateFilter}
-					onStateFilterChange={setStateFilter}
-					availableStates={availableStates}
 					hostFilter={hostFilter}
 					onHostFilterChange={setHostFilter}
 					availableHosts={hosts}
-					sortDirection={sortDirection}
-					onSortDirectionChange={setSortDirection}
 					groupBy={groupBy}
 					onGroupByChange={setGroupBy}
+					onCollapseAllGroups={() =>
+						setCollapsedGroups(
+							groupedItems?.map((group) => group.project) ?? [],
+						)
+					}
+					onExpandAllGroups={() => setCollapsedGroups([])}
+					hiddenColumns={hiddenColumns}
+					onToggleColumn={toggleColumn}
 					dateRange={dateRange}
 					onDateRangeChange={setDateRange}
 					onDateRangeClear={clearDateRange}
+					stateCounts={stateCounts}
+					stateFilter={stateFilter}
+					onStateFilterChange={setStateFilter}
 					onRefresh={refetch}
 					isFetching={isFetching}
 				/>
 
-				<ContainersStateSummary
-					stateCounts={stateCounts}
-					stateFilter={stateFilter}
-					onStateFilterChange={setStateFilter}
-				/>
+				<div className="mt-6">
+					<ContainersTable
+						isLoading={isLoading}
+						isError={isError}
+						error={error}
+						groupBy={groupBy}
+						sortKey={sortKey}
+						sortDirection={sortDirection}
+						onSortChange={setSort}
+						hiddenColumns={hiddenColumns}
+						collapsedGroups={collapsedGroups}
+						onToggleGroup={toggleGroup}
+						emptyMessage={
+							stateFilter === REMOVED_STATE
+								? "No removed containers with stored logs."
+								: "No containers found."
+						}
+						hasActiveFilters={hasActiveFilters}
+						onClearFilters={clearFilters}
+						filteredContainers={filteredContainers}
+						groupedItems={groupedItems}
+						pageItems={pageItems}
+						pendingActions={pendingActions}
+						pendingComposeActions={pendingComposeActions}
+						isReadOnly={isReadOnly}
+						statsMap={statsMap}
+						statsHistory={statsHistory}
+						onStart={startContainerAction}
+						onStop={stopContainerAction}
+						onRestart={restartContainerAction}
+						onDelete={deleteContainerAction}
+						onComposeAction={composeAction}
+						onViewLogs={handleViewLogs}
+						onPurgeHistory={(container) =>
+							setPurgeTarget({
+								name: getContainerUrlIdentifier(container),
+								host: container.host,
+								removed: true,
+							})
+						}
+						onRetry={() => {
+							void refetch();
+						}}
+					/>
+				</div>
 
-				<ContainersTable
-					isLoading={isLoading}
-					isError={isError}
-					error={error}
-					groupBy={groupBy}
-					emptyMessage={
-						stateFilter === REMOVED_STATE
-							? "No removed containers with stored logs."
-							: "No containers found."
-					}
-					filteredContainers={filteredContainers}
-					groupedItems={groupedItems}
-					pageItems={pageItems}
-					pendingActions={pendingActions}
-					pendingComposeActions={pendingComposeActions}
-					isReadOnly={isReadOnly}
-					statsMap={statsMap}
-					statsHistory={statsHistory}
-					onStart={startContainerAction}
-					onStop={stopContainerAction}
-					onRestart={restartContainerAction}
-					onDelete={deleteContainerAction}
-					onComposeAction={composeAction}
-					onViewLogs={handleViewLogs}
-					onPurgeHistory={(container) =>
-						setPurgeTarget({
-							name: getContainerUrlIdentifier(container),
-							host: container.host,
-							removed: true,
-						})
-					}
-					onRetry={() => {
-						void refetch();
-					}}
-				/>
-
-				<ContainersPagination
-					totalItems={filteredContainers.length}
-					startIndex={startIndex}
-					endIndex={endIndex}
-					page={page}
-					totalPages={totalPages}
-					pageSize={pageSize}
-					onPageChange={setPage}
-					onPageSizeChange={setPageSize}
-				/>
+				{!groupedItems && (
+					<div className="mt-6">
+						<ContainersPagination
+							totalItems={filteredContainers.length}
+							startIndex={startIndex}
+							endIndex={endIndex}
+							page={page}
+							totalPages={totalPages}
+							pageSize={pageSize}
+							onPageChange={setPage}
+							onPageSizeChange={setPageSize}
+						/>
+					</div>
+				)}
 			</section>
 
 			<ConfirmActionDialog
@@ -372,7 +446,12 @@ export function ContainersDashboard() {
 			/>
 
 			<ContainersLogsSheet
-				container={selectedContainer}
+				container={sheetContainer}
+				stats={sheetContainer ? statsMap[sheetContainer.id] : undefined}
+				history={sheetContainer ? (statsHistory[sheetContainer.id] ?? []) : []}
+				hostAddress={
+					hosts.find((host) => host.name === sheetContainer?.host)?.host
+				}
 				isOpen={isLogsSheetOpen}
 				isReadOnly={isReadOnly}
 				onOpenChange={handleLogsSheetOpenChange}

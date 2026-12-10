@@ -1,4 +1,4 @@
-import { authenticatedFetch } from "@/lib/api-client";
+import { authenticatedFetch, readJson } from "@/lib/api-client";
 import { API_BASE_URL } from "@/types/api";
 
 const ENDPOINT = `${API_BASE_URL}/api/v1/settings/log-storage`;
@@ -8,6 +8,7 @@ export interface UpdateLogStoragePayload {
 	enabled?: boolean;
 	perContainerMB?: number;
 	totalMB?: number;
+	removedDays?: number;
 }
 
 export async function updateLogStorage(
@@ -24,6 +25,6 @@ export async function updateLogStorage(
 		throw new Error(message || "Failed to update log storage settings");
 	}
 
-	const data = (await response.json()) as { message?: string };
+	const data = await readJson<{ message?: string }>(response);
 	return data.message ?? "Log storage settings updated";
 }

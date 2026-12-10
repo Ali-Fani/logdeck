@@ -1,6 +1,7 @@
-// Package alerts contains the alerting engine: it watches container events
-// and log streams, matches them against the configured rules, and delivers
-// notifications to the configured channels.
+// Package alerts contains the alerting engine: it watches container events,
+// log streams, collection health and container resource use, matches them
+// against the configured rules, and delivers notifications to the configured
+// channels.
 //
 // Concurrency model: a single run goroutine owns all mutable state (compiled
 // rules, subscription handles, rate/cooldown windows, the event-stream child
@@ -8,7 +9,8 @@
 // non-blocking match messages onto firedCh. A single dispatcher goroutine
 // consumes fired alerts, appends them to history, delivers them to the
 // configured channels, and records each delivery outcome on the history entry.
-// Helper goroutines exist only for single container-inspect lookups.
+// Helper goroutines exist only for single container-inspect lookups and the
+// resource-rule stats sample taken on each resync tick.
 package alerts
 
 import (
@@ -19,6 +21,7 @@ import (
 	"log"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -27,8 +30,10 @@ import (
 
 	"github.com/AmoabaKelvin/logdeck/internal/config"
 	"github.com/AmoabaKelvin/logdeck/internal/docker"
+	"github.com/AmoabaKelvin/logdeck/internal/health"
 	"github.com/AmoabaKelvin/logdeck/internal/logstream"
 	"github.com/AmoabaKelvin/logdeck/internal/models"
+	"github.com/AmoabaKelvin/logdeck/internal/redact"
 )
 
 const (
@@ -38,6 +43,12 @@ const (
 
 	defaultResyncInterval = 60 * time.Second
 	inspectTimeout        = 5 * time.Second
+	// sampleTimeout bounds one resource-rule stats sample across every host.
+	sampleTimeout = 30 * time.Second
+	// sampleJitter absorbs the scheduling delay between resync ticks, so a
+	// condition held for exactly a rule's window fires on that tick rather
+	// than the next one.
+	sampleJitter = 5 * time.Second
 	// deliverBudget bounds one delivery cycle (attempt + retry wait +
 	// attempt).
 	deliverBudget = 30 * time.Second
@@ -50,6 +61,12 @@ const (
 	// container is treated as part of the same incident by rules watching
 	// both actions.
 	oomDieWindow = 10 * time.Second
+	// stopWindow is how long after a kill or restart event a die counts as
+	// a stop rather than a crash.
+	stopWindow = 60 * time.Second
+	// restartSettle separates a restart event that announces a stop from one
+	// that trails a die or start already seen.
+	restartSettle = 2 * time.Second
 	// windowIdleTTL is how long a (rule, host, container) key may go without
 	// a match before its window state is pruned.
 	windowIdleTTL = 24 * time.Hour
@@ -73,6 +90,10 @@ type eventClient interface {
 	streamEvents(ctx context.Context) <-chan docker.EngineEvent
 	inspectExit(ctx context.Context, host, containerID string) (exitCode string, oomKilled bool, err error)
 	inspectHealth(ctx context.Context, host, containerID string) (status string, err error)
+	stoppedByUser(ctx context.Context, host, containerID string) bool
+	// sampleStats reads stats for the running containers any of rules
+	// targets. listed holds the hosts whose containers could be listed.
+	sampleStats(ctx context.Context, rules []*compiledRule) (containers []sampledContainer, listed map[string]bool)
 }
 
 // dockerEventAdapter adapts *docker.MultiHostClient to eventClient. It is a
@@ -97,6 +118,10 @@ func (a dockerEventAdapter) inspectExit(ctx context.Context, host, containerID s
 	return strconv.Itoa(resp.State.ExitCode), resp.State.OOMKilled, nil
 }
 
+func (a dockerEventAdapter) stoppedByUser(ctx context.Context, host, containerID string) bool {
+	return a.c.StoppedByUser(ctx, host, containerID)
+}
+
 // inspectHealth resolves a container's current healthcheck state. Returns ""
 // (not an error) for a container with no healthcheck configured. Works on both
 // Docker and Podman, which is why it can recover Podman's health state after
@@ -112,6 +137,61 @@ func (a dockerEventAdapter) inspectHealth(ctx context.Context, host, containerID
 	return resp.State.Health.Status, nil
 }
 
+// sampleStats lists the running containers once per host the rules can
+// target, then reads stats only for the containers they target. The stats
+// reads go through the same short-lived cache the dashboard uses.
+func (a dockerEventAdapter) sampleStats(ctx context.Context, rules []*compiledRule) ([]sampledContainer, map[string]bool) {
+	byHost := a.c.RunningContainers(ctx, func(host string) bool {
+		return slices.ContainsFunc(rules, func(r *compiledRule) bool {
+			return len(r.spec.Hosts) == 0 || slices.Contains(r.spec.Hosts, host)
+		})
+	})
+	listed := make(map[string]bool, len(byHost))
+	var containers []sampledContainer
+	var ids []docker.ContainerIdentifier
+	for host, infos := range byHost {
+		listed[host] = true
+		for _, info := range infos {
+			name := ""
+			if len(info.Names) > 0 {
+				name = strings.TrimPrefix(info.Names[0], "/")
+			}
+			if !slices.ContainsFunc(rules, func(r *compiledRule) bool { return r.spec.Matches(host, name, info.Labels) }) {
+				continue
+			}
+			containers = append(containers, sampledContainer{host: host, id: info.ID, name: name, labels: info.Labels})
+			ids = append(ids, docker.ContainerIdentifier{ID: info.ID, Host: host})
+		}
+	}
+	if len(ids) == 0 {
+		return nil, listed
+	}
+	stats := a.c.GetBulkContainerStats(ctx, ids)
+	byID := make(map[string]*models.ContainerStats, len(stats))
+	for i := range stats {
+		byID[stats[i].Host+"|"+stats[i].ID] = &stats[i]
+	}
+	for i := range containers {
+		containers[i].stats = byID[containers[i].host+"|"+containers[i].id]
+	}
+	return containers, listed
+}
+
+// sampledContainer is one running container a resource rule targets, with
+// its stats; stats is nil when the read failed.
+type sampledContainer struct {
+	host, id, name string
+	labels         map[string]string
+	stats          *models.ContainerStats
+}
+
+// statsSample is one resource-rule sample posted back to the run loop.
+type statsSample struct {
+	at         time.Time
+	containers []sampledContainer
+	listed     map[string]bool
+}
+
 // matchMsg is one log-rule match pushed from a sink to the run loop.
 type matchMsg struct {
 	gen           uint64
@@ -119,6 +199,7 @@ type matchMsg struct {
 	host          string
 	containerID   string
 	containerName string
+	project       string
 	sample        string
 }
 
@@ -145,6 +226,7 @@ type Engine struct {
 	reconcileCh chan struct{}
 	firedCh     chan matchMsg
 	inspectCh   chan inspectResult
+	statsCh     chan statsSample
 	dispatchCh  chan models.Alert
 	flushStop   chan struct{}
 
@@ -155,6 +237,10 @@ type Engine struct {
 	deliverCtx context.Context
 	skipRetry  <-chan struct{}
 
+	// health is read by collection rules on every resync tick; nil disables
+	// them.
+	health *health.Tracker
+
 	resyncInterval time.Duration
 	now            func() time.Time
 	wg             sync.WaitGroup
@@ -164,9 +250,9 @@ type Engine struct {
 }
 
 // NewEngine creates an alerting engine that reads rules through manager,
-// watches events through the provider's Docker clients, and subscribes to
-// log records through hub.
-func NewEngine(provider DockerProvider, manager *config.Manager, hub *logstream.Hub) *Engine {
+// watches events through the provider's Docker clients, subscribes to log
+// records through hub, and evaluates collection rules against tracker.
+func NewEngine(provider DockerProvider, manager *config.Manager, hub *logstream.Hub, tracker *health.Tracker) *Engine {
 	alertsFn := func() config.AlertsConfig {
 		fc := manager.FileConfigSnapshot()
 		if fc.Alerts == nil {
@@ -174,8 +260,14 @@ func NewEngine(provider DockerProvider, manager *config.Manager, hub *logstream.
 		}
 		return *fc.Alerts
 	}
-	historyPath := filepath.Join(filepath.Dir(manager.ConfigFilePath()), "alerts-history.json")
-	return newEngine(hub, func() eventClient { return dockerEventAdapter{c: provider.Docker()} }, alertsFn, historyPath)
+	e := newEngine(hub, func() eventClient { return dockerEventAdapter{c: provider.Docker()} }, alertsFn, HistoryPath(manager.ConfigFilePath()))
+	e.health = tracker
+	return e
+}
+
+// HistoryPath returns the alert history file that sits next to the config file.
+func HistoryPath(configFilePath string) string {
+	return filepath.Join(filepath.Dir(configFilePath), "alerts-history.json")
 }
 
 // newEngine is the internal constructor; tests inject fakes here.
@@ -189,6 +281,7 @@ func newEngine(hub engineHub, source func() eventClient, alertsFn func() config.
 		reconcileCh:    make(chan struct{}, 1),
 		firedCh:        make(chan matchMsg, firedBuffer),
 		inspectCh:      make(chan inspectResult, inspectBuffer),
+		statsCh:        make(chan statsSample, 1),
 		dispatchCh:     make(chan models.Alert, dispatchBuffer),
 		flushStop:      make(chan struct{}),
 		resyncInterval: defaultResyncInterval,
@@ -270,6 +363,11 @@ func (e *Engine) History(limit int) []models.Alert {
 	return e.hist.list(limit)
 }
 
+// AllHistory returns every retained alert, newest first. Backups use it.
+func (e *Engine) AllHistory() []models.Alert {
+	return e.hist.list(e.hist.max)
+}
+
 func (e *Engine) ClearHistory() {
 	e.hist.clear()
 }
@@ -288,10 +386,22 @@ type runState struct {
 	ctx context.Context
 	gen uint64
 
-	subs       map[string]*activeSub // live log-rule subscriptions by rule ID
+	subs map[string]*activeSub // live log-rule subscriptions by rule ID
+	// eventRules holds every rule that is not a log rule: event, collection
+	// and resource rules.
 	eventRules []*compiledRule
 	windows    map[string]*ruleWindow // by ruleID|host|containerName
+	incidents  map[string]*incident   // collection failures by ruleID|host
+	resources  map[string]*incident   // resource rule state by ruleID|host|containerName
+	loops      map[string]*incident   // fired restart loops by ruleID|host|containerName
 	lastOOM    map[string]time.Time   // last oom event by host|containerID
+	stopping   map[string]time.Time   // last kill or restart event by host|containerID
+	lifecycle  map[string]time.Time   // last die or start event by host|containerID
+	// crashed holds containers whose last die was not a stop, by
+	// host|containerID; their next start is a restart.
+	crashed map[string]bool
+	// sampling is set while a resource-rule stats sample is in flight.
+	sampling bool
 
 	events       <-chan docker.EngineEvent
 	eventsCancel context.CancelFunc
@@ -302,10 +412,16 @@ type runState struct {
 // state.
 func (e *Engine) run(ctx context.Context) {
 	st := &runState{
-		ctx:     ctx,
-		subs:    make(map[string]*activeSub),
-		windows: make(map[string]*ruleWindow),
-		lastOOM: make(map[string]time.Time),
+		ctx:       ctx,
+		subs:      make(map[string]*activeSub),
+		windows:   make(map[string]*ruleWindow),
+		incidents: make(map[string]*incident),
+		resources: make(map[string]*incident),
+		loops:     make(map[string]*incident),
+		lastOOM:   make(map[string]time.Time),
+		stopping:  make(map[string]time.Time),
+		lifecycle: make(map[string]time.Time),
+		crashed:   make(map[string]bool),
 	}
 	e.openEvents(st, e.source())
 	e.reconcile(st)
@@ -325,6 +441,12 @@ func (e *Engine) run(ctx context.Context) {
 			e.checkEventClient(st)
 			e.pruneWindows(st)
 			e.logDrops()
+			e.checkCollection(st)
+			e.settleRestarts(st)
+			e.sampleResources(st)
+		case s := <-e.statsCh:
+			st.sampling = false
+			e.checkResources(st, s)
 		case m := <-e.firedCh:
 			e.handleMatch(st, m)
 		case ev, ok := <-st.events:
@@ -415,6 +537,199 @@ func (e *Engine) reconcile(st *runState) {
 				delete(st.windows, key)
 			}
 		}
+		for _, m := range []map[string]*incident{st.incidents, st.resources, st.loops} {
+			for key := range m {
+				if id, _, _ := strings.Cut(key, "|"); stale[id] {
+					delete(m, key)
+				}
+			}
+		}
+	}
+}
+
+// incident is the state of a condition that sends a recovery when it clears:
+// a collection rule's failure on one host ("" for the log store), a resource
+// rule's container, or a fired restart loop. It outlives the condition until
+// the cooldown has passed, so a flapping host or container does not notify on
+// every flap.
+type incident struct {
+	rule          *compiledRule
+	host          string
+	containerID   string
+	containerName string
+	project       string
+	reason        string    // what the last fire reported
+	since         time.Time // resource rules: first sample over the limit, zero when under
+	fired         bool      // a failure was sent and its recovery has not been
+	lastFired     time.Time
+}
+
+// checkCollection fires a collection rule for every host (and the log store)
+// that has been failing for at least the rule's window, and sends a recovery
+// once a fired failure clears. Failures come one per host, so a host outage is
+// one alert however many containers it takes down. It runs on the resync
+// tick, which bounds how late a failure or recovery is noticed.
+func (e *Engine) checkCollection(st *runState) {
+	if e.health == nil {
+		return
+	}
+	failures := e.health.Failures()
+	now := e.now()
+
+	failing := make(map[string]bool)
+	for _, rule := range st.eventRules {
+		if rule.typ != "collection" {
+			continue
+		}
+		for _, f := range failures {
+			// The log store (Host "") serves every host, so every collection
+			// rule watches it.
+			if f.Host != "" && !rule.spec.Matches(f.Host, "", nil) {
+				continue
+			}
+			key := rule.id + "|" + f.Host
+			failing[key] = true
+			inc := st.incidents[key]
+			if inc == nil {
+				inc = &incident{rule: rule, host: f.Host}
+				st.incidents[key] = inc
+			}
+			if inc.fired || now.Sub(f.Since) < rule.window {
+				continue
+			}
+			if !inc.lastFired.IsZero() && now.Sub(inc.lastFired) < rule.cooldown {
+				continue
+			}
+			inc.fired, inc.lastFired, inc.reason = true, now, f.Reason
+			e.emit(rule, f.Host, "", "", "", f.Reason, "", 0)
+		}
+	}
+
+	for key, inc := range st.incidents {
+		if failing[key] {
+			continue
+		}
+		if inc.fired {
+			inc.fired = false
+			e.emitRecovery(inc.rule, inc.host, "", "", "", "collection recovered", inc.reason)
+		}
+		if now.Sub(inc.lastFired) >= inc.rule.cooldown {
+			delete(st.incidents, key)
+		}
+	}
+}
+
+// sampleResources reads stats for the containers that enabled resource rules
+// target, off the run loop, and posts the sample back on statsCh. With no
+// enabled resource rule nothing is read; a sample still in flight skips the
+// tick.
+func (e *Engine) sampleResources(st *runState) {
+	var rules []*compiledRule
+	for _, rule := range st.eventRules {
+		if rule.typ == "resource" {
+			rules = append(rules, rule)
+		}
+	}
+	if len(rules) == 0 || st.sampling {
+		return
+	}
+	st.sampling = true
+	client := st.eventsClient
+	runCtx := st.ctx
+	at := e.now()
+	e.wg.Add(1)
+	go func() {
+		defer e.wg.Done()
+		ctx, cancel := context.WithTimeout(runCtx, sampleTimeout)
+		defer cancel()
+		containers, listed := client.sampleStats(ctx, rules)
+		select {
+		case e.statsCh <- statsSample{at: at, containers: containers, listed: listed}:
+		case <-runCtx.Done():
+		}
+	}()
+}
+
+// checkResources fires a resource rule for every container whose usage has
+// stayed over the limit for the rule's window, and sends a recovery once a
+// fired container is back under it or has stopped. A container whose stats
+// could not be read, or whose host could not be listed, keeps its state.
+func (e *Engine) checkResources(st *runState, s statsSample) {
+	seen := make(map[string]bool)
+	for _, rule := range st.eventRules {
+		if rule.typ != "resource" {
+			continue
+		}
+		for _, c := range s.containers {
+			if !rule.spec.Matches(c.host, c.name, c.labels) {
+				continue
+			}
+			key := rule.id + "|" + c.host + "|" + c.name
+			seen[key] = true
+			if c.stats == nil {
+				continue
+			}
+			value, over := rule.usage(c.stats)
+			metric, limit := rule.limit()
+			inc := st.resources[key]
+			if !over {
+				if inc != nil {
+					e.settleResource(st, key, inc, s.at, fmt.Sprintf("%s back under %s (now %s)", metric, limit, value))
+				}
+				continue
+			}
+			if inc == nil {
+				inc = &incident{rule: rule, host: c.host, containerName: c.name, project: docker.ComposeProject(c.labels)}
+				st.resources[key] = inc
+			}
+			inc.containerID = c.id
+			if inc.since.IsZero() {
+				inc.since = s.at
+			}
+			if inc.fired || s.at.Sub(inc.since) < rule.window-sampleJitter {
+				continue
+			}
+			if !inc.lastFired.IsZero() && s.at.Sub(inc.lastFired) < rule.cooldown {
+				continue
+			}
+			inc.fired, inc.lastFired = true, s.at
+			inc.reason = fmt.Sprintf("%s above %s for %ds (now %s)", metric, limit, int(rule.window.Seconds()), value)
+			e.emit(rule, c.host, c.id, c.name, inc.project, inc.reason, "", 0)
+		}
+	}
+
+	for key, inc := range st.resources {
+		if !seen[key] && s.listed[inc.host] {
+			e.settleResource(st, key, inc, s.at, "container stopped")
+		}
+	}
+}
+
+// settleResource records that a resource rule's container is no longer over
+// the limit: a fired incident sends its recovery, and the state is dropped
+// once the cooldown since the last fire has passed.
+func (e *Engine) settleResource(st *runState, key string, inc *incident, now time.Time, reason string) {
+	inc.since = time.Time{}
+	if inc.fired {
+		inc.fired = false
+		e.emitRecovery(inc.rule, inc.host, inc.containerID, inc.containerName, inc.project, reason, inc.reason)
+	}
+	if now.Sub(inc.lastFired) >= inc.rule.cooldown {
+		delete(st.resources, key)
+	}
+}
+
+// settleRestarts sends a recovery for every fired restart loop whose
+// container has since gone a full window without restarting.
+func (e *Engine) settleRestarts(st *runState) {
+	now := e.now()
+	for key, inc := range st.loops {
+		if w := st.windows[key]; w != nil && w.idleSince(now) < inc.rule.window {
+			continue
+		}
+		delete(st.loops, key)
+		e.emitRecovery(inc.rule, inc.host, inc.containerID, inc.containerName, inc.project,
+			fmt.Sprintf("no restart for %ds", int(inc.rule.window.Seconds())), inc.reason)
 	}
 }
 
@@ -426,7 +741,9 @@ func (e *Engine) subscribeRule(st *runState, rule *compiledRule) {
 	st.gen++
 	gen := st.gen
 	spec := rule.spec
-	opts := models.LogOptions{Timestamps: true, Tail: "0", ShowStdout: true, ShowStderr: true}
+	// Rules match the original line, so turning redaction on never changes
+	// which alerts fire. The sample is stored and sent, so it is redacted.
+	opts := models.LogOptions{Timestamps: true, Tail: "0", ShowStdout: true, ShowStderr: true, Unredacted: true}
 	sink := func(rec logstream.Record) {
 		if !rule.matchesEntry(rec.Entry) {
 			return
@@ -437,7 +754,8 @@ func (e *Engine) subscribeRule(st *runState, rule *compiledRule) {
 			host:          rec.Host,
 			containerID:   rec.ContainerID,
 			containerName: rec.ContainerName,
-			sample:        entrySample(rec.Entry),
+			project:       docker.ComposeProject(rec.Labels),
+			sample:        recordSample(rec),
 		}
 		select {
 		case e.firedCh <- m:
@@ -460,7 +778,7 @@ func (e *Engine) handleMatch(st *runState, m matchMsg) {
 	if !res.fire {
 		return
 	}
-	e.emit(m.rule, m.host, m.containerID, m.containerName, logReason(m.rule), m.sample, res.suppressed)
+	e.emit(m.rule, m.host, m.containerID, m.containerName, m.project, logReason(m.rule), m.sample, res.suppressed)
 }
 
 // handleEvent routes one engine event. Only die, oom, and unhealthy health
@@ -468,15 +786,51 @@ func (e *Engine) handleMatch(st *runState, m matchMsg) {
 // and are ignored here.
 func (e *Engine) handleEvent(st *runState, ev docker.EngineEvent) {
 	base, _, _ := strings.Cut(ev.Action, ": ")
+	key := ev.Host + "|" + ev.ContainerID
 	switch base {
+	case "kill":
+		// Docker sends kill before the die of every stop and restart. HUP,
+		// USR1 and USR2 are reloads, not stops.
+		switch ev.Labels["signal"] {
+		case "1", "10", "12":
+		default:
+			st.stopping[key] = e.now()
+		}
+	case "restart":
+		// Podman sends restart before a user restart's die, but after the die
+		// when a restart policy brings a crashed container back. Docker sends
+		// it after the start.
+		if e.now().Sub(st.lifecycle[key]) > restartSettle {
+			st.stopping[key] = e.now()
+		}
+	case "start":
+		st.lifecycle[key] = e.now()
+		// A start after a die that was not a stop is a restart: a restart
+		// policy, or someone, bringing a crashed container back.
+		if st.crashed[key] {
+			delete(st.crashed, key)
+			e.recordEventMatch(st, ev, "restart", "")
+		}
+	case "destroy":
+		delete(st.stopping, key)
+		delete(st.lifecycle, key)
+		delete(st.crashed, key)
 	case "die":
+		st.lifecycle[key] = e.now()
+		if at, ok := st.stopping[key]; ok {
+			delete(st.stopping, key)
+			if e.now().Sub(at) < stopWindow {
+				return
+			}
+		}
+		st.crashed[key] = true
 		switch ev.ExitCode {
 		case "":
 			e.spawnInspect(st, ev)
 		case "0":
 			// Clean exit: not an alert condition.
 		default:
-			e.recordEventMatch(st, ev, "die", ev.ExitCode)
+			e.spawnStopCheck(st, ev)
 		}
 	case "oom":
 		e.recordEventMatch(st, ev, "oom", "")
@@ -515,8 +869,28 @@ func (e *Engine) spawnInspect(st *runState, ev docker.EngineEvent) {
 			res.fire = true
 		} else {
 			res.exitCode = exitCode
-			res.fire = exitCode != "0" || oomKilled
+			res.fire = (exitCode != "0" || oomKilled) && !client.stoppedByUser(ictx, ev.Host, ev.ContainerID)
 		}
+		select {
+		case e.inspectCh <- res:
+		case <-runCtx.Done():
+		}
+	}()
+}
+
+// spawnStopCheck fires a die unless Podman recorded it as a user stop, which
+// it announces with no event beforehand. The event's exit code is kept:
+// inspect resets it once a restart policy brings the container back.
+func (e *Engine) spawnStopCheck(st *runState, ev docker.EngineEvent) {
+	client := st.eventsClient
+	runCtx := st.ctx
+	e.wg.Add(1)
+	go func() {
+		defer e.wg.Done()
+		ictx, cancel := context.WithTimeout(runCtx, inspectTimeout)
+		defer cancel()
+		res := inspectResult{ev: ev, action: "die", exitCode: ev.ExitCode}
+		res.fire = !client.stoppedByUser(ictx, ev.Host, ev.ContainerID)
 		select {
 		case e.inspectCh <- res:
 		case <-runCtx.Done():
@@ -555,8 +929,8 @@ func (e *Engine) handleInspect(st *runState, r inspectResult) {
 	e.recordEventMatch(st, r.ev, r.action, r.exitCode)
 }
 
-// recordEventMatch runs one die/oom occurrence through every matching event
-// rule's window.
+// recordEventMatch runs one die/oom/unhealthy/restart occurrence through every
+// matching event rule's window.
 func (e *Engine) recordEventMatch(st *runState, ev docker.EngineEvent, action, exitCode string) {
 	name := strings.TrimPrefix(ev.ContainerName, "/")
 	oomKey := ev.Host + "|" + ev.ContainerID
@@ -581,7 +955,12 @@ func (e *Engine) recordEventMatch(st *runState, ev docker.EngineEvent, action, e
 		if !res.fire {
 			continue
 		}
-		e.emit(rule, ev.Host, ev.ContainerID, name, eventReason(rule, action, exitCode), eventSample(action, exitCode), res.suppressed)
+		reason := eventReason(rule, action, exitCode)
+		project := docker.ComposeProject(ev.Labels)
+		if action == "restart" {
+			st.loops[key] = &incident{rule: rule, host: ev.Host, containerID: ev.ContainerID, containerName: name, project: project, reason: reason}
+		}
+		e.emit(rule, ev.Host, ev.ContainerID, name, project, reason, eventSample(action, exitCode), res.suppressed)
 	}
 }
 
@@ -596,10 +975,20 @@ func (e *Engine) window(st *runState, key string, rule *compiledRule) *ruleWindo
 	return w
 }
 
-// emit builds the alert and hands it to the dispatcher without blocking the
-// run loop; a full dispatch queue drops the alert with a log line.
-func (e *Engine) emit(rule *compiledRule, host, containerID, containerName, reason, sample string, suppressed int) {
-	alert := models.Alert{
+// emit builds the alert and hands it to the dispatcher.
+func (e *Engine) emit(rule *compiledRule, host, containerID, containerName, project, reason, sample string, suppressed int) {
+	e.send(e.newAlert(rule, host, containerID, containerName, project, reason, sample, suppressed))
+}
+
+// emitRecovery sends the notice that a fired condition has cleared.
+func (e *Engine) emitRecovery(rule *compiledRule, host, containerID, containerName, project, reason, sample string) {
+	alert := e.newAlert(rule, host, containerID, containerName, project, reason, sample, 0)
+	alert.Recovered = true
+	e.send(alert)
+}
+
+func (e *Engine) newAlert(rule *compiledRule, host, containerID, containerName, project, reason, sample string, suppressed int) models.Alert {
+	return models.Alert{
 		ID:            newAlertID(),
 		RuleID:        rule.id,
 		RuleName:      rule.name,
@@ -607,16 +996,22 @@ func (e *Engine) emit(rule *compiledRule, host, containerID, containerName, reas
 		Host:          host,
 		ContainerID:   containerID,
 		ContainerName: containerName,
+		Project:       project,
 		Reason:        reason,
 		Sample:        sample,
 		Count:         rule.threshold,
 		Suppressed:    suppressed,
 		FiredAt:       e.now().UTC().Format(time.RFC3339),
 	}
+}
+
+// send hands an alert to the dispatcher without blocking the run loop; a
+// full dispatch queue drops the alert with a log line.
+func (e *Engine) send(alert models.Alert) {
 	select {
 	case e.dispatchCh <- alert:
 	default:
-		log.Printf("alerts: dispatch queue full, dropping alert %s (rule %q)", alert.ID, rule.name)
+		log.Printf("alerts: dispatch queue full, dropping alert %s (rule %q)", alert.ID, alert.RuleName)
 	}
 }
 
@@ -660,6 +1055,7 @@ func (e *Engine) shutdownRun(st *runState) {
 			// Discarded: window state is in-memory and dies with the process,
 			// so partial matches at shutdown cannot fire later anyway.
 		case <-e.inspectCh:
+		case <-e.statsCh:
 		default:
 			close(e.dispatchCh)
 			return
@@ -670,7 +1066,8 @@ func (e *Engine) shutdownRun(st *runState) {
 // dispatchLoop consumes fired alerts: each alert is appended to history first
 // (Delivery nil) so a hung channel can never lose it, then delivered to every
 // enabled channel (read live from config; no enabled channels means
-// history-only) and its history entry updated with the summary result. It exits
+// history-only) and its history entry updated with the summary result. An
+// alert an active silence matches is recorded as muted and not delivered. It exits
 // when the run loop closes dispatchCh, then stops the history flusher, which
 // performs the final synchronous flush. Once the shutdown drain budget has
 // expired, remaining alerts are recorded as failed ("shutdown") without a
@@ -678,8 +1075,14 @@ func (e *Engine) shutdownRun(st *runState) {
 func (e *Engine) dispatchLoop() {
 	defer close(e.flushStop)
 	for alert := range e.dispatchCh {
+		cfg := e.alertsFn()
+		if firedAt, err := time.Parse(time.RFC3339, alert.FiredAt); err == nil && silenced(cfg.Silences, alert, firedAt) {
+			alert.Delivery = &models.DeliveryResult{Status: "muted"}
+			e.hist.append(alert)
+			continue
+		}
 		e.hist.append(alert)
-		channels := enabledChannels(e.alertsFn().Channels)
+		channels := enabledChannels(cfg.Channels)
 		if len(channels) == 0 {
 			continue
 		}
@@ -726,6 +1129,9 @@ func eventReason(rule *compiledRule, action, exitCode string) string {
 		if action == "unhealthy" {
 			return "container became unhealthy"
 		}
+		if action == "restart" {
+			return "container restarted"
+		}
 		return fmt.Sprintf("container died (exit %s)", exitCode)
 	}
 	if action == "oom" {
@@ -734,6 +1140,9 @@ func eventReason(rule *compiledRule, action, exitCode string) string {
 	if action == "unhealthy" {
 		return fmt.Sprintf("%d unhealthy transitions within %ds", rule.threshold, int(rule.window.Seconds()))
 	}
+	if action == "restart" {
+		return fmt.Sprintf("%d restarts within %ds", rule.threshold, int(rule.window.Seconds()))
+	}
 	return fmt.Sprintf("%d container deaths within %ds (last exit %s)", rule.threshold, int(rule.window.Seconds()), exitCode)
 }
 
@@ -741,10 +1150,22 @@ func eventSample(action, exitCode string) string {
 	if action == "oom" {
 		return "oom"
 	}
-	if action == "unhealthy" {
-		return "unhealthy"
+	if action == "unhealthy" || action == "restart" {
+		return action
 	}
 	return "die (exit " + exitCode + ")"
+}
+
+// recordSample is the redacted sample of a record from an unredacted
+// subscription. The line is parsed again after redaction, so the sample reads
+// as every other reader sees the line.
+func recordSample(rec logstream.Record) string {
+	entry := rec.Entry
+	target := redact.Target{Host: rec.Host, Name: rec.ContainerName, Project: docker.ComposeProject(rec.Labels)}
+	if rules := redact.Active().For(target); rules != nil {
+		entry = models.ParseLogLine(rules.Line(entry.Raw), entry.Stream)
+	}
+	return entrySample(entry)
 }
 
 // entrySample picks the line recorded as the alert's sample.

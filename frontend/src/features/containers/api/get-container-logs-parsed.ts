@@ -1,4 +1,4 @@
-import { authenticatedFetch } from "@/lib/api-client";
+import { authenticatedFetch, readJson } from "@/lib/api-client";
 import { iterateNDJSONStream } from "@/lib/ndjson";
 import { API_BASE_URL } from "@/types/api";
 
@@ -23,9 +23,13 @@ export interface LogEntry {
 	raw?: string;
 	fields?: Record<string, string>;
 	continuationCount?: number;
-	// Present only on aggregated multi-container streams.
+	// Set on live streams, which arrive line by line: this line folds into
+	// the entry before it. The server decides; see models.IsContinuationLogEntry.
+	continuation?: boolean;
+	// Present only on aggregated multi-container streams and stored logs.
 	containerId?: string;
 	containerName?: string;
+	host?: string;
 }
 
 export interface ContainerLogsParsedResponse {
@@ -39,14 +43,11 @@ export interface LogStreamHeartbeat {
 	type: "heartbeat";
 }
 
-export function isLogStreamHeartbeat(
-	value: unknown,
+export function isLogStreamHeartbeat<TLogEntry>(
+	value: TLogEntry | LogStreamHeartbeat,
 ): value is LogStreamHeartbeat {
 	return (
-		typeof value === "object" &&
-		value !== null &&
-		"type" in value &&
-		value.type === "heartbeat"
+		value instanceof Object && "type" in value && value.type === "heartbeat"
 	);
 }
 
@@ -129,7 +130,7 @@ export async function getContainerLogsParsed(
 		throw new Error(message || `Failed to fetch logs for container ${id}`);
 	}
 
-	const data: ContainerLogsParsedResponse = await response.json();
+	const data = await readJson<ContainerLogsParsedResponse>(response);
 	return data.logs || [];
 }
 
@@ -167,6 +168,30 @@ export async function* streamContainerLogsParsed(
 	}
 }
 
+/**
+ * Level colour for a log row, where a filled pill on every line would be more
+ * chrome than signal. The filter popover still uses the pill version.
+ */
+export function getLogLevelTextColor(level: LogLevel | undefined): string {
+	switch (level ?? "UNKNOWN") {
+		case "TRACE":
+		case "DEBUG":
+			return "text-muted-foreground";
+		case "INFO":
+			return "text-blue-600 dark:text-blue-400";
+		case "WARN":
+		case "WARNING":
+			return "text-amber-600 dark:text-amber-400";
+		case "ERROR":
+			return "text-red-600 dark:text-red-400";
+		case "FATAL":
+		case "PANIC":
+			return "font-semibold text-red-700 dark:text-red-300";
+		default:
+			return "text-muted-foreground";
+	}
+}
+
 export function getLogLevelBadgeColor(level: LogLevel | undefined): string {
 	switch (level ?? "UNKNOWN") {
 		case "TRACE":
@@ -188,14 +213,6 @@ export function getLogLevelBadgeColor(level: LogLevel | undefined): string {
 }
 
 const STRUCTURED_FIELD_REGEX = /^([A-Za-z_][A-Za-z0-9_.-]*)\s*[:=]\s*(.+)$/;
-const STACK_TRACE_PREFIXES = [
-	"at ",
-	"File ",
-	"Traceback ",
-	"Caused by:",
-	"... ",
-	"goroutine ",
-];
 
 export function groupRelatedLogEntries<TLogEntry extends LogEntry>(
 	entries: TLogEntry[],
@@ -216,18 +233,13 @@ export function groupRelatedLogEntries<TLogEntry extends LogEntry>(
 }
 
 function isContinuationLogEntry(entry: LogEntry, previous: LogEntry): boolean {
-	if (entry.level !== "UNKNOWN") return false;
 	// Aggregate streams interleave containers; never fold a line into another
-	// container's entry.
-	if (entry.containerName !== previous.containerName) return false;
-
-	const message = (entry.message ?? entry.raw ?? "").trim();
-	const previousMessage = (previous.message ?? previous.raw ?? "").trim();
-	if (!message || !previousMessage) return false;
-
-	if (STRUCTURED_FIELD_REGEX.test(message)) return true;
-
-	return isProblemLevel(previous.level) && isStackTraceContinuation(message);
+	// container's entry. Names alone can collide across hosts.
+	return (
+		entry.continuation === true &&
+		entry.containerId === previous.containerId &&
+		entry.containerName === previous.containerName
+	);
 }
 
 function appendContinuationLogEntry<TLogEntry extends LogEntry>(
@@ -236,37 +248,18 @@ function appendContinuationLogEntry<TLogEntry extends LogEntry>(
 ): TLogEntry {
 	const message = (continuation.message ?? continuation.raw ?? "").trim();
 	const raw = continuation.raw?.trim();
-	const fields = { ...(entry.fields ?? {}) };
+	const fields = { ...entry.fields };
 	const fieldMatch = message.match(STRUCTURED_FIELD_REGEX);
 
 	if (fieldMatch) {
 		fields[fieldMatch[1]] = fieldMatch[2].trim();
 	}
 
-	// Cast needed: spreading a generic and overriding base fields is not
-	// assignable back to TLogEntry as far as the compiler can prove.
 	return {
 		...entry,
 		message: [entry.message, message].filter(Boolean).join("\n"),
 		raw: [entry.raw, raw].filter(Boolean).join("\n"),
 		fields: Object.keys(fields).length > 0 ? fields : entry.fields,
 		continuationCount: (entry.continuationCount ?? 0) + 1,
-	} as TLogEntry;
-}
-
-function isProblemLevel(level: LogLevel | undefined): boolean {
-	return (
-		level === "WARN" ||
-		level === "WARNING" ||
-		level === "ERROR" ||
-		level === "FATAL" ||
-		level === "PANIC"
-	);
-}
-
-function isStackTraceContinuation(message: string): boolean {
-	return (
-		STACK_TRACE_PREFIXES.some((prefix) => message.startsWith(prefix)) ||
-		(message.startsWith("/") && message.includes(":"))
-	);
+	};
 }

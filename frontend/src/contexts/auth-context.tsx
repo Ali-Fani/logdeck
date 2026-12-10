@@ -1,11 +1,6 @@
+import { useQueryClient } from "@tanstack/react-query";
 import type React from "react";
-import {
-	createContext,
-	useCallback,
-	useContext,
-	useEffect,
-	useState,
-} from "react";
+import { createContext, useContext, useEffect, useState } from "react";
 
 import { getAuthToken, removeAuthToken, setAuthToken } from "@/lib/api-client";
 import { isAuthEnabled as fetchIsAuthEnabled } from "@/lib/auth-config";
@@ -23,71 +18,80 @@ interface AuthContextType {
 	isLoading: boolean;
 	isAuthEnabled: boolean;
 	login: (username: string, password: string) => Promise<void>;
+	/** Signs in with a session token issued by the OIDC callback. */
+	loginWithToken: (token: string) => Promise<void>;
 	logout: () => void;
 }
 
-const AuthContext = createContext<AuthContextType | undefined>(undefined);
+export const AuthContext = createContext<AuthContextType | undefined>(
+	undefined,
+);
 
 export function AuthProvider({ children }: { children: React.ReactNode }) {
+	const queryClient = useQueryClient();
 	const [user, setUser] = useState<User | null>(null);
-	const [token, setToken] = useState<string | null>(null);
+	const [token, setToken] = useState<string | null>(getAuthToken);
 	const [isLoading, setIsLoading] = useState(true);
 	const [isAuthEnabled, setIsAuthEnabled] = useState(true);
 
-	const checkIfAuthEnabled = useCallback(async () => {
-		try {
-			setIsAuthEnabled(await fetchIsAuthEnabled());
-		} catch (error) {
-			// Status unknown - keep the default (enabled) to fail closed
-			console.error("Failed to check auth status:", error);
-		} finally {
-			setIsLoading(false);
-		}
-	}, []);
-
-	const verifyToken = useCallback(async (tokenToVerify: string) => {
-		try {
-			const response = await fetch(`${API_BASE_URL}/api/v1/auth/me`, {
-				headers: {
-					Authorization: `Bearer ${tokenToVerify}`,
-				},
-			});
-
-			if (response.ok) {
-				const data = await response.json();
-				setUser(data.user);
-				setToken(tokenToVerify);
-				setIsAuthEnabled(true);
-			} else if (response.status === 404) {
-				// Auth endpoint doesn't exist - auth is disabled
-				setIsAuthEnabled(false);
-				removeAuthToken();
-				setToken(null);
-				setUser(null);
-			} else {
-				removeAuthToken();
-				setToken(null);
-				setUser(null);
-			}
-		} catch (error) {
-			console.error("Failed to verify token:", error);
-			removeAuthToken();
-			setToken(null);
-			setUser(null);
-		} finally {
-			setIsLoading(false);
-		}
-	}, []);
-
 	useEffect(() => {
+		async function checkIfAuthEnabled() {
+			try {
+				setIsAuthEnabled(await fetchIsAuthEnabled());
+			} catch (error) {
+				// Status unknown - keep the default (enabled) to fail closed
+				console.error("Failed to check auth status:", error);
+			} finally {
+				setIsLoading(false);
+			}
+		}
+
+		async function verifyToken(tokenToVerify: string) {
+			try {
+				const response = await fetch(`${API_BASE_URL}/api/v1/auth/me`, {
+					headers: {
+						Authorization: `Bearer ${tokenToVerify}`,
+					},
+				});
+
+				// A sign-in while this check ran (the SSO callback, say) stored a
+				// new token; this answer is about the old one and must not undo it.
+				if (getAuthToken() !== tokenToVerify) {
+					return;
+				}
+
+				if (response.ok) {
+					const data = await response.json();
+					setUser(data.user);
+					setToken(tokenToVerify);
+					setIsAuthEnabled(true);
+				} else if (response.status === 404) {
+					// Auth endpoint doesn't exist - auth is disabled
+					setIsAuthEnabled(false);
+					removeAuthToken();
+					setToken(null);
+					setUser(null);
+				} else if (response.status === 401) {
+					// Only a 401 rejects the token. A restart or a proxy error keeps
+					// it for the next request to decide.
+					removeAuthToken();
+					setToken(null);
+					setUser(null);
+				}
+			} catch (error) {
+				console.error("Failed to verify token:", error);
+			} finally {
+				setIsLoading(false);
+			}
+		}
+
 		const storedToken = getAuthToken();
 		if (storedToken) {
-			setToken(storedToken);
 			verifyToken(storedToken);
 		} else {
 			checkIfAuthEnabled();
 		}
-	}, [verifyToken, checkIfAuthEnabled]);
+	}, []);
 
 	const login = async (username: string, password: string) => {
 		try {
@@ -115,10 +119,25 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 		}
 	};
 
+	const loginWithToken = async (newToken: string) => {
+		const response = await fetch(`${API_BASE_URL}/api/v1/auth/me`, {
+			headers: { Authorization: `Bearer ${newToken}` },
+		});
+		if (!response.ok) {
+			throw new Error("Sign-in failed. Please try again.");
+		}
+		const data = await response.json();
+		setAuthToken(newToken);
+		setToken(newToken);
+		setUser(data.user);
+	};
+
 	const logout = () => {
 		removeAuthToken();
 		setToken(null);
 		setUser(null);
+		// Nothing fetched under the old session should outlive it.
+		queryClient.clear();
 	};
 
 	const value: AuthContextType = {
@@ -128,6 +147,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 		isLoading,
 		isAuthEnabled,
 		login,
+		loginWithToken,
 		logout,
 	};
 

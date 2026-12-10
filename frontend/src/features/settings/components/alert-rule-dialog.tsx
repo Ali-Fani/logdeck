@@ -1,20 +1,5 @@
-import { useQuery } from "@tanstack/react-query";
-import {
-	ArrowLeftIcon,
-	CheckIcon,
-	HeartPulseIcon,
-	type LucideIcon,
-	MemoryStickIcon,
-	OctagonXIcon,
-	RegexIcon,
-	RotateCcwIcon,
-	SlidersHorizontalIcon,
-	TrendingUpIcon,
-	XIcon,
-} from "lucide-react";
-import { type ReactNode, useMemo, useState } from "react";
+import { type ReactNode, useState } from "react";
 import { toast } from "sonner";
-
 import { Button } from "@/components/ui/button";
 import {
 	Dialog,
@@ -23,6 +8,22 @@ import {
 	DialogHeader,
 	DialogTitle,
 } from "@/components/ui/dialog";
+import {
+	AlertTriangleIcon,
+	ArrowLeftIcon,
+	CheckIcon,
+	GaugeIcon,
+	HeartPulseIcon,
+	type IconComponent,
+	MemoryStickIcon,
+	OctagonXIcon,
+	RefreshCwIcon,
+	RegexIcon,
+	RotateCcwIcon,
+	SlidersHorizontalIcon,
+	TrendingUpIcon,
+	XIcon,
+} from "@/components/ui/icons";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import {
@@ -34,16 +35,17 @@ import {
 } from "@/components/ui/select";
 import { Separator } from "@/components/ui/separator";
 import { Spinner } from "@/components/ui/spinner";
-import { getContainers } from "@/features/containers/api/get-containers";
-import {
-	formatContainerName,
-	getComposeProject,
-} from "@/features/containers/components/container-utils";
 import { cn } from "@/lib/utils";
 
 import type { AlertRulePayload } from "../api/create-alert-rule";
-import type { AlertEventKind, AlertRule } from "../api/get-alert-rules";
+import type {
+	AlertEventKind,
+	AlertResourceMetric,
+	AlertRule,
+	AlertRuleType,
+} from "../api/get-alert-rules";
 import { useCreateAlertRule, useUpdateAlertRule } from "../hooks/use-alerts";
+import { useTargetOptions } from "../hooks/use-target-options";
 import { MultiCombobox } from "./multi-combobox";
 
 const LOG_LEVELS = [
@@ -58,12 +60,18 @@ const LOG_LEVELS = [
 
 interface FormState {
 	name: string;
-	type: "log" | "event";
+	type: AlertRuleType;
+	/** Collection and resource rules: how long the condition lasts first. */
+	delayMinutes: string;
 	minLevel: string;
 	pattern: string;
 	die: boolean;
 	oom: boolean;
 	unhealthy: boolean;
+	restart: boolean;
+	metric: AlertResourceMetric;
+	aboveValue: string;
+	aboveUnit: "percent" | "MiB" | "GiB";
 	rateEnabled: boolean;
 	threshold: string;
 	windowSeconds: string;
@@ -77,11 +85,16 @@ interface FormState {
 const EMPTY_FORM: FormState = {
 	name: "",
 	type: "log",
+	delayMinutes: "2",
 	minLevel: "any",
 	pattern: "",
 	die: false,
 	oom: false,
 	unhealthy: false,
+	restart: false,
+	metric: "memory",
+	aboveValue: "90",
+	aboveUnit: "percent",
 	rateEnabled: false,
 	threshold: "1",
 	windowSeconds: "",
@@ -94,7 +107,7 @@ const EMPTY_FORM: FormState = {
 
 interface Preset {
 	id: string;
-	icon: LucideIcon;
+	icon: IconComponent;
 	title: string;
 	description: string;
 	form: Partial<FormState>;
@@ -126,6 +139,21 @@ const PRESETS: Preset[] = [
 		focus: null,
 	},
 	{
+		id: "restart-loop",
+		icon: RefreshCwIcon,
+		title: "Restart loop",
+		description: "A container restarts 3 times within 10 minutes.",
+		form: {
+			name: "Restart loop",
+			type: "event",
+			restart: true,
+			rateEnabled: true,
+			threshold: "3",
+			windowSeconds: "600",
+		},
+		focus: null,
+	},
+	{
 		id: "oom",
 		icon: MemoryStickIcon,
 		title: "Out of memory",
@@ -139,6 +167,15 @@ const PRESETS: Preset[] = [
 		title: "Health check failing",
 		description: "A container's health check transitions to unhealthy.",
 		form: { name: "Health check failing", type: "event", unhealthy: true },
+		focus: null,
+	},
+	{
+		id: "high-memory",
+		icon: GaugeIcon,
+		title: "High memory",
+		description:
+			"A container stays above 90% of its memory limit for 5 minutes.",
+		form: { name: "High memory", type: "resource", delayMinutes: "5" },
 		focus: null,
 	},
 	{
@@ -165,6 +202,15 @@ const PRESETS: Preset[] = [
 		focus: "pattern",
 	},
 	{
+		id: "collection",
+		icon: AlertTriangleIcon,
+		title: "Collection failing",
+		description:
+			"LogDeck can't reach a host, read a container's logs or store them.",
+		form: { name: "Collection failing", type: "collection" },
+		focus: null,
+	},
+	{
 		id: "custom",
 		icon: SlidersHorizontalIcon,
 		title: "Custom",
@@ -176,15 +222,33 @@ const PRESETS: Preset[] = [
 
 function ruleToForm(rule: AlertRule): FormState {
 	const cooldown = rule.cooldownSeconds ?? 0;
+	const isSustained = rule.type === "collection" || rule.type === "resource";
+	const bytes = rule.aboveBytes ?? 0;
+	const gib = 1024 ** 3;
 	return {
 		name: rule.name,
 		type: rule.type,
+		delayMinutes: isSustained
+			? String(Math.max(1, Math.round((rule.windowSeconds ?? 60) / 60)))
+			: EMPTY_FORM.delayMinutes,
+		restart: rule.events?.includes("restart") ?? false,
+		metric: rule.metric ?? EMPTY_FORM.metric,
+		aboveValue:
+			bytes > 0
+				? String(
+						bytes % gib === 0 ? bytes / gib : Math.round(bytes / 1024 ** 2),
+					)
+				: rule.abovePercent
+					? String(rule.abovePercent)
+					: EMPTY_FORM.aboveValue,
+		aboveUnit: bytes > 0 ? (bytes % gib === 0 ? "GiB" : "MiB") : "percent",
 		minLevel: rule.minLevel ?? "any",
 		pattern: rule.pattern ?? "",
 		die: rule.events?.includes("die") ?? false,
 		oom: rule.events?.includes("oom") ?? false,
 		unhealthy: rule.events?.includes("unhealthy") ?? false,
-		rateEnabled: rule.threshold > 1 || Boolean(rule.windowSeconds),
+		rateEnabled:
+			!isSustained && (rule.threshold > 1 || Boolean(rule.windowSeconds)),
 		threshold: String(rule.threshold),
 		windowSeconds: rule.windowSeconds ? String(rule.windowSeconds) : "",
 		containers: rule.containers ?? [],
@@ -211,25 +275,52 @@ function buildPayload(
 		threshold: 1,
 	};
 
-	if (form.type === "log") {
+	if (form.type === "collection" || form.type === "resource") {
+		const minutes = Number.parseInt(form.delayMinutes, 10);
+		if (Number.isNaN(minutes) || minutes < 1 || minutes > 60) {
+			return { error: "The duration must be between 1 and 60 minutes" };
+		}
+		payload.windowSeconds = minutes * 60;
+	}
+	if (form.type === "resource") {
+		const value = Number.parseFloat(form.aboveValue);
+		if (Number.isNaN(value) || value <= 0) {
+			return { error: "The limit must be greater than 0" };
+		}
+		payload.metric = form.metric;
+		if (form.metric === "memory" && form.aboveUnit !== "percent") {
+			payload.aboveBytes = Math.round(
+				value * 1024 ** (form.aboveUnit === "GiB" ? 3 : 2),
+			);
+		} else if (form.metric === "memory" && value > 100) {
+			return { error: "A memory percentage can't be above 100" };
+		} else {
+			payload.abovePercent = value;
+		}
+	} else if (form.type === "log") {
 		const pattern = form.pattern.trim();
 		if (form.minLevel === "any" && !pattern) {
 			return { error: "Log rules need a minimum level or a pattern" };
 		}
 		if (form.minLevel !== "any") payload.minLevel = form.minLevel;
 		if (pattern) payload.pattern = pattern;
-	} else {
+	} else if (form.type === "event") {
 		const events: AlertEventKind[] = [];
 		if (form.die) events.push("die");
 		if (form.oom) events.push("oom");
 		if (form.unhealthy) events.push("unhealthy");
+		if (form.restart) events.push("restart");
 		if (events.length === 0) {
 			return { error: "Event rules need at least one event" };
 		}
 		payload.events = events;
 	}
 
-	if (form.rateEnabled) {
+	if (
+		form.rateEnabled &&
+		form.type !== "collection" &&
+		form.type !== "resource"
+	) {
 		const threshold = Number.parseInt(form.threshold, 10);
 		if (!Number.isNaN(threshold) && threshold > 0) {
 			payload.threshold = threshold;
@@ -246,8 +337,12 @@ function buildPayload(
 			form.cooldownUnit === "minutes" ? cooldown * 60 : cooldown;
 	}
 
-	if (form.containers.length > 0) payload.containers = form.containers;
-	if (form.projects.length > 0) payload.projects = form.projects;
+	// A collection failure belongs to a host, so collection rules target hosts
+	// only.
+	if (form.type !== "collection") {
+		if (form.containers.length > 0) payload.containers = form.containers;
+		if (form.projects.length > 0) payload.projects = form.projects;
+	}
 	if (form.hosts.length > 0) payload.hosts = form.hosts;
 
 	return { payload };
@@ -258,7 +353,32 @@ function formatList(values: string[]): string {
 	return `${values[0]}, ${values[1]} and ${values.length - 2} more`;
 }
 
+function quietPeriod(form: FormState): string {
+	if (!form.cooldownValue) return "5 minutes";
+	const unit =
+		form.cooldownValue === "1"
+			? form.cooldownUnit.slice(0, -1)
+			: form.cooldownUnit;
+	return `${form.cooldownValue} ${unit}`;
+}
+
+function resourceLimit(form: FormState): string {
+	const metric = form.metric === "cpu" ? "CPU" : "memory";
+	if (form.metric === "memory" && form.aboveUnit !== "percent") {
+		return `${metric} above ${form.aboveValue || "?"} ${form.aboveUnit}`;
+	}
+	return `${metric} above ${form.aboveValue || "?"}%`;
+}
+
 function summarize(form: FormState): string {
+	if (form.type === "collection") {
+		const hosts = form.hosts.length > 0 ? formatList(form.hosts) : "any host";
+		const minutes = form.delayMinutes || "?";
+		return `When LogDeck can't collect from ${hosts} or store logs for ${minutes} ${
+			minutes === "1" ? "minute" : "minutes"
+		} → alert once per host and again when it recovers. A new failure within ${quietPeriod(form)} of the last alert waits until then.`;
+	}
+
 	const targets: string[] = [];
 	if (form.containers.length > 0) targets.push(formatList(form.containers));
 	if (form.projects.length > 0) {
@@ -268,6 +388,13 @@ function summarize(form: FormState): string {
 	}
 	if (form.hosts.length > 0) targets.push(`on ${formatList(form.hosts)}`);
 	const target = targets.length > 0 ? targets.join(", ") : "any container";
+
+	if (form.type === "resource") {
+		const minutes = form.delayMinutes || "?";
+		return `When ${target} stays at ${resourceLimit(form)} for ${minutes} ${
+			minutes === "1" ? "minute" : "minutes"
+		} → alert, and again when it settles. A new alert for the same container within ${quietPeriod(form)} of the last waits until then.`;
+	}
 
 	let condition: string;
 	if (form.type === "log") {
@@ -290,6 +417,7 @@ function summarize(form: FormState): string {
 				form.die ? "dies" : "",
 				form.oom ? "runs out of memory" : "",
 				form.unhealthy ? "becomes unhealthy" : "",
+				form.restart ? "restarts" : "",
 			]
 				.filter(Boolean)
 				.join(" or ") || "…";
@@ -298,18 +426,7 @@ function summarize(form: FormState): string {
 			: events;
 	}
 
-	let quiet: string;
-	if (form.cooldownValue) {
-		const unit =
-			form.cooldownValue === "1"
-				? form.cooldownUnit.slice(0, -1)
-				: form.cooldownUnit;
-		quiet = `${form.cooldownValue} ${unit}`;
-	} else {
-		quiet = "5 minutes";
-	}
-
-	return `When ${target} ${condition} → alert, then stay quiet for ${quiet}.`;
+	return `When ${target} ${condition} → alert, then stay quiet for ${quietPeriod(form)}.`;
 }
 
 // Extends the click target above/below the visual bounds so 32-36px controls
@@ -324,7 +441,7 @@ function SectionLabel({ children }: { children: ReactNode }) {
 	);
 }
 
-function ToggleChip({
+export function ToggleChip({
 	label,
 	pressed,
 	onToggle,
@@ -392,6 +509,7 @@ function PresetGrid({ onPick }: { onPick: (preset: Preset) => void }) {
 					key={preset.id}
 					type="button"
 					onClick={() => onPick(preset)}
+					aria-label={`${preset.title} ${preset.description}`}
 					className="flex items-start gap-3 rounded-xl border p-3 text-left transition-colors hover:border-primary/40 hover:bg-accent/50"
 				>
 					<span className="flex size-9 shrink-0 items-center justify-center rounded-xs border bg-muted/50">
@@ -427,8 +545,12 @@ export function AlertRuleDialog({
 				onEscapeKeyDown={(e) => {
 					// Escape while a target combobox list is open should close the
 					// list (handled by the combobox itself), not dismiss the dialog.
-					const target = e.target as HTMLElement | null;
-					if (target?.closest("[data-combobox-open]")) e.preventDefault();
+					if (
+						e.target instanceof Element &&
+						e.target.closest("[data-combobox-open]")
+					) {
+						e.preventDefault();
+					}
 				}}
 			>
 				{open && <RuleEditor rule={rule} onClose={() => onOpenChange(false)} />}
@@ -459,32 +581,7 @@ function RuleEditor({
 	const updateMutation = useUpdateAlertRule();
 	const isSaving = createMutation.isPending || updateMutation.isPending;
 
-	const containersQuery = useQuery({
-		queryKey: ["containers"],
-		queryFn: getContainers,
-		staleTime: 30_000,
-	});
-
-	const targetOptions = useMemo(() => {
-		const containers = new Set<string>();
-		const projects = new Set<string>();
-		const hosts = new Set<string>();
-		for (const container of containersQuery.data?.containers ?? []) {
-			const name = formatContainerName(container.names);
-			if (name !== "—") containers.add(name);
-			const project = getComposeProject(container.labels);
-			if (project) projects.add(project);
-			if (container.host) hosts.add(container.host);
-		}
-		for (const host of containersQuery.data?.hosts ?? []) {
-			hosts.add(host.name);
-		}
-		return {
-			containers: [...containers],
-			projects: [...projects],
-			hosts: [...hosts],
-		};
-	}, [containersQuery.data]);
+	const targetOptions = useTargetOptions();
 
 	function set<K extends keyof FormState>(key: K, value: FormState[K]) {
 		setForm((prev) => ({ ...prev, [key]: value }));
@@ -494,6 +591,24 @@ function RuleEditor({
 		setForm({ ...EMPTY_FORM, ...preset.form });
 		setInitialFocus(preset.focus);
 		setScreen("form");
+	}
+
+	// A crash loop is a die and a restart each round, so restart is picked on
+	// its own: one rule counting both would reach its threshold twice as fast.
+	function toggleEvent(kind: AlertEventKind) {
+		setForm((prev) => {
+			if (prev[kind]) return { ...prev, [kind]: false };
+			if (kind === "restart") {
+				return {
+					...prev,
+					die: false,
+					oom: false,
+					unhealthy: false,
+					restart: true,
+				};
+			}
+			return { ...prev, [kind]: true, restart: false };
+		});
 	}
 
 	function enableRate() {
@@ -596,9 +711,119 @@ function RuleEditor({
 					>
 						Event
 					</Button>
+					<Button
+						type="button"
+						size="sm"
+						variant={form.type === "resource" ? "default" : "outline"}
+						onClick={() => set("type", "resource")}
+					>
+						Resource
+					</Button>
+					<Button
+						type="button"
+						size="sm"
+						variant={form.type === "collection" ? "default" : "outline"}
+						onClick={() => set("type", "collection")}
+					>
+						Collection
+					</Button>
 				</div>
 
-				{form.type === "log" ? (
+				{form.type === "resource" ? (
+					<div className="space-y-2">
+						<div className="flex flex-wrap items-center gap-x-1.5 gap-y-2 text-sm">
+							Alert when
+							<Select
+								value={form.metric}
+								onValueChange={(v) =>
+									setForm((prev) => ({
+										...prev,
+										metric: v === "cpu" ? "cpu" : "memory",
+										aboveUnit: "percent",
+									}))
+								}
+							>
+								<SelectTrigger size="sm" className="w-28" aria-label="Metric">
+									<SelectValue />
+								</SelectTrigger>
+								<SelectContent>
+									<SelectItem value="cpu">CPU</SelectItem>
+									<SelectItem value="memory">memory</SelectItem>
+								</SelectContent>
+							</Select>
+							stays above
+							<Input
+								id="alert-rule-above"
+								type="number"
+								min={0}
+								value={form.aboveValue}
+								onChange={(e) => set("aboveValue", e.target.value)}
+								aria-label="Limit"
+								className="h-8 w-16 text-center tabular-nums"
+							/>
+							{form.metric === "memory" ? (
+								<Select
+									value={form.aboveUnit}
+									onValueChange={(v) =>
+										set("aboveUnit", v === "MiB" || v === "GiB" ? v : "percent")
+									}
+								>
+									<SelectTrigger size="sm" className="w-20" aria-label="Unit">
+										<SelectValue />
+									</SelectTrigger>
+									<SelectContent>
+										<SelectItem value="percent">%</SelectItem>
+										<SelectItem value="MiB">MiB</SelectItem>
+										<SelectItem value="GiB">GiB</SelectItem>
+									</SelectContent>
+								</Select>
+							) : (
+								"%"
+							)}
+							for
+							<InlineNumberInput
+								id="alert-rule-duration"
+								value={form.delayMinutes}
+								onChange={(v) => set("delayMinutes", v)}
+								min={1}
+								max={60}
+								placeholder="5"
+								ariaLabel="Duration in minutes"
+							/>
+							minutes
+						</div>
+						<p className="text-xs text-muted-foreground">
+							{form.metric === "cpu"
+								? "CPU as the dashboard shows it: 100% is one full core."
+								: "A percentage is of the container's memory limit, or of the host's memory when it has none."}{" "}
+							Checked once a minute, only for running containers this rule
+							targets.
+						</p>
+					</div>
+				) : form.type === "collection" ? (
+					<div className="space-y-2">
+						<div className="flex flex-wrap items-center gap-x-1.5 gap-y-2 text-sm">
+							Alert when LogDeck can't list a host, can't collect a container's
+							logs, or can't store logs, for at least
+							<InlineNumberInput
+								id="alert-rule-delay"
+								value={form.delayMinutes}
+								onChange={(v) => set("delayMinutes", v)}
+								min={1}
+								max={60}
+								placeholder="2"
+								ariaLabel="Delay in minutes"
+							/>
+							minutes
+						</div>
+						<p className="text-xs text-muted-foreground">
+							Checked once a minute. Containers whose logs the engine can't read
+							and containers excluded from storage don't count. LogDeck can't
+							alert while it is stopped itself; point an external monitor at
+							/api/v1/healthz?strict=1 for that.
+						</p>
+					</div>
+				) : form.type === "log" ? (
 					<div className="space-y-3">
 						<div className="flex items-start gap-3">
 							<div className="space-y-1.5">
@@ -633,6 +858,7 @@ function RuleEditor({
 									onChange={(e) => set("pattern", e.target.value)}
 									placeholder="connection refused"
 									className="h-8 font-mono"
+									// oxlint-disable-next-line jsx-a11y/no-autofocus -- moves focus to the field the picked preset needs; the dialog is already open, so Radix won't
 									autoFocus={initialFocus === "pattern"}
 								/>
 								<p className="text-xs text-muted-foreground">
@@ -642,26 +868,32 @@ function RuleEditor({
 						</div>
 					</div>
 				) : (
-					<div className="flex items-center gap-2">
+					<div className="flex flex-wrap items-center gap-2">
 						<ToggleChip
 							label="Container died"
 							pressed={form.die}
-							onToggle={() => set("die", !form.die)}
+							onToggle={() => toggleEvent("die")}
 						/>
 						<ToggleChip
 							label="Out of memory"
 							pressed={form.oom}
-							onToggle={() => set("oom", !form.oom)}
+							onToggle={() => toggleEvent("oom")}
 						/>
 						<ToggleChip
 							label="Unhealthy"
 							pressed={form.unhealthy}
-							onToggle={() => set("unhealthy", !form.unhealthy)}
+							onToggle={() => toggleEvent("unhealthy")}
+						/>
+						<ToggleChip
+							label="Restarted"
+							pressed={form.restart}
+							onToggle={() => toggleEvent("restart")}
 						/>
 					</div>
 				)}
 
-				{form.rateEnabled ? (
+				{form.type === "collection" ||
+				form.type === "resource" ? null : form.rateEnabled ? (
 					<div className="flex flex-wrap items-center gap-x-1.5 gap-y-2 text-sm">
 						Alert after
 						<InlineNumberInput
@@ -713,34 +945,45 @@ function RuleEditor({
 			<div className="space-y-3">
 				<div className="space-y-1.5">
 					<SectionLabel>Where</SectionLabel>
-					{form.containers.length === 0 &&
+					{form.type === "collection" ? (
+						<p className="text-xs text-muted-foreground">
+							{form.hosts.length === 0 ? "Applies to all hosts. " : ""}
+							Log storage failures alert whatever the hosts.
+						</p>
+					) : (
+						form.containers.length === 0 &&
 						form.projects.length === 0 &&
 						form.hosts.length === 0 && (
 							<p className="text-xs text-muted-foreground">
 								Applies to all containers. Narrow it down below.
 							</p>
-						)}
+						)
+					)}
 				</div>
-				<div className="space-y-1.5">
-					<Label htmlFor="alert-rule-containers">Containers</Label>
-					<MultiCombobox
-						id="alert-rule-containers"
-						placeholder="Add container..."
-						options={targetOptions.containers}
-						selected={form.containers}
-						onChange={(values) => set("containers", values)}
-					/>
-				</div>
-				<div className="space-y-1.5">
-					<Label htmlFor="alert-rule-projects">Compose projects</Label>
-					<MultiCombobox
-						id="alert-rule-projects"
-						placeholder="Add compose project..."
-						options={targetOptions.projects}
-						selected={form.projects}
-						onChange={(values) => set("projects", values)}
-					/>
-				</div>
+				{form.type !== "collection" && (
+					<>
+						<div className="space-y-1.5">
+							<Label htmlFor="alert-rule-containers">Containers</Label>
+							<MultiCombobox
+								id="alert-rule-containers"
+								placeholder="Add container..."
+								options={targetOptions.containers}
+								selected={form.containers}
+								onChange={(values) => set("containers", values)}
+							/>
+						</div>
+						<div className="space-y-1.5">
+							<Label htmlFor="alert-rule-projects">Compose projects</Label>
+							<MultiCombobox
+								id="alert-rule-projects"
+								placeholder="Add compose project..."
+								options={targetOptions.projects}
+								selected={form.projects}
+								onChange={(values) => set("projects", values)}
+							/>
+						</div>
+					</>
+				)}
 				<div className="space-y-1.5">
 					<Label htmlFor="alert-rule-hosts">Hosts</Label>
 					<MultiCombobox
@@ -772,8 +1015,13 @@ function RuleEditor({
 					)}
 				</div>
 				<p className="text-xs text-muted-foreground">
-					Repeat occurrences during the quiet period are counted and reported on
-					the next alert.
+					{form.type === "collection"
+						? "A recovery notice is sent as soon as collection works again."
+						: form.type === "resource"
+							? "A recovery notice is sent when use drops back under the limit or the container stops."
+							: form.restart
+								? "A recovery notice is sent once the container goes a full window without restarting."
+								: "Repeat occurrences during the quiet period are counted and reported on the next alert."}
 				</p>
 			</div>
 
@@ -790,6 +1038,7 @@ function RuleEditor({
 						placeholder="api errors"
 						maxLength={64}
 						className="h-8"
+						// oxlint-disable-next-line jsx-a11y/no-autofocus -- moves focus to the field the picked preset needs; the dialog is already open, so Radix won't
 						autoFocus={initialFocus === "name"}
 					/>
 				</div>

@@ -11,6 +11,7 @@ package logstore
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"log"
 	"os"
@@ -21,6 +22,7 @@ import (
 
 	"github.com/AmoabaKelvin/logdeck/internal/config"
 	"github.com/AmoabaKelvin/logdeck/internal/docker"
+	"github.com/AmoabaKelvin/logdeck/internal/health"
 	"github.com/AmoabaKelvin/logdeck/internal/logstream"
 	"github.com/AmoabaKelvin/logdeck/internal/models"
 
@@ -33,6 +35,10 @@ const (
 	// batchLines and batchInterval bound one write transaction.
 	batchLines    = 500
 	batchInterval = 250 * time.Millisecond
+	// Commit failures back the writer off between these bounds. The cap is
+	// also the most a failing store can delay shutdown.
+	minCommitBackoff = time.Second
+	maxCommitBackoff = 5 * time.Second
 	// syncInterval is the container lifecycle poll cadence.
 	syncInterval = 15 * time.Second
 	// listTimeout bounds one container listing; an unreachable host must not
@@ -91,18 +97,21 @@ type Limits func() config.ResolvedLogStoreConfig
 
 // Store owns the SQLite database, the ingestion pipeline, and retention.
 type Store struct {
-	db     *sql.DB
-	path   string
-	limits Limits
+	db *sql.DB
+	// writerDB has one connection shared by ingestion, lifecycle, retention,
+	// and purge. They wait in Go's pool instead of competing for SQLite's
+	// write lock. db keeps history queries independent of that queue.
+	writerDB *sql.DB
+	path     string
+	limits   Limits
 	// codec packs and unpacks sealed blocks. Its encoder and decoder are safe
 	// for concurrent use, so the writer and every reader share one.
 	codec *blockCodec
 
 	ingestCh chan ingestMsg
 	// retainCh signals the writer to run a retention sweep between batches. It is
-	// coalescing (buffered one, non-blocking send): all writes go through the
-	// single writer goroutine, so eviction and ingestion never hold two competing
-	// write transactions.
+	// coalescing (buffered one, non-blocking send): retention runs between ingest
+	// batches, and writerDB serializes both with lifecycle and purge writes.
 	retainCh chan struct{}
 	drops    atomic.Uint64
 	// evictions counts retention sweeps that actually freed bytes. The writer
@@ -113,6 +122,10 @@ type Store struct {
 	// live row count it never decreases when retention evicts, so measurement can
 	// report true ingestion throughput. Maintained only for the stress harness.
 	committed atomic.Int64
+	// snapshots counts Snapshot calls in progress, and walGrew asks the writer
+	// for a checkpoint once they are done; see Snapshot.
+	snapshots atomic.Int32
+	walGrew   atomic.Bool
 
 	// mu guards resume, gaps, and invalidated, all read by goroutines other
 	// than the one that writes them.
@@ -145,6 +158,10 @@ type Store struct {
 	// lifecycle pass. The periodic sync remains the safety net, but recoverable
 	// gaps should not sit pending until its next tick.
 	reconcileCh chan struct{}
+
+	// health records backfill, write and disk outcomes; nil records nothing.
+	// Set by Start before any goroutine reads it.
+	health *health.Tracker
 }
 
 // DBPath returns the log database path that sits next to the config file
@@ -216,15 +233,29 @@ func Open(path string, limits Limits) (*Store, error) {
 		db.Close()
 		return nil, err
 	}
+	writerDB, err := sql.Open("sqlite", dsn)
+	if err != nil {
+		db.Close()
+		return nil, fmt.Errorf("open log store writer: %w", err)
+	}
+	writerDB.SetMaxOpenConns(1)
+	writerDB.SetMaxIdleConns(1)
+	if err := writerDB.PingContext(ctx); err != nil {
+		writerDB.Close()
+		db.Close()
+		return nil, fmt.Errorf("open log store writer: %w", err)
+	}
 
 	codec, err := newBlockCodec()
 	if err != nil {
+		writerDB.Close()
 		db.Close()
 		return nil, err
 	}
 
 	return &Store{
 		db:          db,
+		writerDB:    writerDB,
 		path:        path,
 		limits:      limits,
 		codec:       codec,
@@ -240,9 +271,25 @@ func Open(path string, limits Limits) (*Store, error) {
 }
 
 // Start runs the ingestion, lifecycle, and retention loops until ctx is
-// cancelled. Use Wait to block until everything has drained.
-func (s *Store) Start(ctx context.Context, hub Hub, provider DockerProvider) {
+// cancelled, recording collection health into tracker. Use Wait to block
+// until everything has drained.
+func (s *Store) Start(ctx context.Context, hub Hub, provider DockerProvider, tracker *health.Tracker) {
+	s.health = tracker
 	s.start(ctx, hub, func() Engine { return provider.Docker() })
+}
+
+// Health returns the store's recorded write and disk state plus the queue
+// counters read now: lines dropped since startup, the writer's backlog, and
+// how many generations still have a dropped-line gap to re-read.
+func (s *Store) Health() health.StorageHealth {
+	h := s.health.Storage()
+	h.DroppedLines = s.drops.Load()
+	h.Backlog = len(s.ingestCh)
+	h.BacklogCap = cap(s.ingestCh)
+	s.mu.Lock()
+	h.Recovering = len(s.gaps)
+	s.mu.Unlock()
+	return h
 }
 
 // start is the injectable form of Start; tests supply fakes.
@@ -321,7 +368,7 @@ func (s *Store) sink(rec logstream.Record) {
 		kind:    msgLine,
 		key:     genKey{host: rec.Host, id: rec.ContainerID},
 		name:    rec.ContainerName,
-		project: composeProject(rec.Labels),
+		project: docker.ComposeProject(rec.Labels),
 	}
 	msg.line = lineFromEntry(rec.Entry)
 
@@ -499,17 +546,5 @@ func (s *Store) Wait() {
 // Close releases the database. Call it after Wait.
 func (s *Store) Close() error {
 	s.codec.close()
-	return s.db.Close()
-}
-
-// composeProject reads the compose project from container labels. Docker
-// Compose and recent podman-compose set the com.docker label; older
-// podman-compose releases only set the io.podman one.
-func composeProject(labels map[string]string) string {
-	for _, label := range []string{"com.docker.compose.project", "io.podman.compose.project"} {
-		if value := labels[label]; value != "" {
-			return value
-		}
-	}
-	return ""
+	return errors.Join(s.writerDB.Close(), s.db.Close())
 }

@@ -1,85 +1,85 @@
 "use client";
 
-import { Github } from "lucide-react";
+import { Github01Icon } from "@hugeicons/core-free-icons";
 import Link from "next/link";
-import * as React from "react";
+import { usePathname } from "next/navigation";
 
 import { MobileSidebar } from "@/components/docs/mobile-sidebar";
-import { ThemeToggle } from "@/components/theme-toggle";
-import { Button } from "@/components/ui/button";
+import { Icon, pill } from "@/components/landing/ui";
 import { cn } from "@/lib/utils";
 
-export function Navbar() {
-  const [scrolled, setScrolled] = React.useState(false);
+const links = [
+  { title: "Features", href: "/#features" },
+  { title: "Install", href: "/#install" },
+  { title: "Compare", href: "/compare/dozzle" },
+  { title: "Docs", href: "/docs/getting-started" },
+  { title: "Blog", href: "/blog" },
+];
 
-  React.useEffect(() => {
-    const handleScroll = () => {
-      setScrolled(window.scrollY > 10);
-    };
-    window.addEventListener("scroll", handleScroll);
-    return () => window.removeEventListener("scroll", handleScroll);
-  }, []);
+// The landing page sits in a narrower dashed frame than the docs.
+export function frameClass(pathname: string) {
+  return pathname === "/" || pathname.startsWith("/blog")
+    ? "max-w-5xl 2xl:max-w-6xl 2xl:px-12"
+    : "max-w-7xl";
+}
+
+export function Navbar() {
+  const pathname = usePathname();
 
   return (
-    <header
-      className={cn(
-        "sticky top-0 z-50 w-full border-b border-border/40 bg-background/95 backdrop-blur supports-[backdrop-filter]:bg-background/60 transition-all",
-        scrolled && "shadow-sm"
-      )}
-    >
-      <div className="container flex h-16 items-center justify-between">
+    <header className="sticky top-0 z-50 border-b border-dashed border-base-200 bg-white/90 backdrop-blur">
+      <div
+        className={cn(
+          "mx-auto flex h-16 w-full items-center justify-between gap-4 border-x border-dashed border-base-200 px-4",
+          frameClass(pathname),
+        )}
+      >
         <div className="flex items-center gap-8">
-          <Link href="/" className="flex items-center space-x-2">
-            <div className="flex items-center gap-2">
-              <span className="font-bold text-xl">LogDeck</span>
-            </div>
+          <Link
+            href="/"
+            aria-label="Homepage"
+            className="text-lg font-medium text-black"
+          >
+            LogDeck
           </Link>
-
-          <nav className="hidden md:flex items-center gap-6">
-            <Link
-              href="/docs/getting-started"
-              className="text-sm font-medium text-muted-foreground hover:text-foreground transition-colors"
-            >
-              Documentation
-            </Link>
-            <Link
-              href="/#features"
-              className="text-sm font-medium text-muted-foreground hover:text-foreground transition-colors"
-            >
-              Features
-            </Link>
-            <Link
-              href="/#installation"
-              className="text-sm font-medium text-muted-foreground hover:text-foreground transition-colors"
-            >
-              Installation
-            </Link>
-            <Link
-              href="/demo"
-              className="text-sm font-medium text-muted-foreground hover:text-foreground transition-colors"
-            >
-              Demo
-            </Link>
+          <nav className="flex items-center gap-6 max-md:hidden">
+            {links.map((link) => {
+              const section = link.href.split("/")[1];
+              const active =
+                !link.href.startsWith("/#") &&
+                pathname.startsWith(`/${section}`);
+              return (
+                <Link
+                  key={link.href}
+                  href={link.href}
+                  className={cn(
+                    "text-sm",
+                    active
+                      ? "text-base-900"
+                      : "text-base-500 hover:text-base-900",
+                  )}
+                >
+                  {link.title}
+                </Link>
+              );
+            })}
           </nav>
         </div>
 
         <div className="flex items-center gap-2">
-          <Button variant="ghost" size="sm" asChild className="md:hidden">
-            <Link href="/demo">Demo</Link>
-          </Button>
-          <Button variant="ghost" size="sm" asChild>
-            <a
-              href="https://github.com/AmoabaKelvin/logdeck"
-              target="_blank"
-              rel="noopener noreferrer"
-              className="flex items-center gap-2"
-            >
-              <Github className="h-4 w-4" />
-              <span className="hidden sm:inline">GitHub</span>
-            </a>
-          </Button>
-          <ThemeToggle />
-          <MobileSidebar />
+          <a
+            href="https://github.com/AmoabaKelvin/logdeck"
+            target="_blank"
+            rel="noopener noreferrer"
+            className={cn(pill.muted, "h-8 gap-2 px-3 max-sm:px-2")}
+          >
+            <Icon icon={Github01Icon} size={16} className="shrink-0" />
+            <span className="max-sm:sr-only">GitHub</span>
+          </a>
+          <Link href="/demo" className={cn(pill.accent, "h-8 px-3")}>
+            Demo
+          </Link>
+          <MobileSidebar links={links} />
         </div>
       </div>
     </header>

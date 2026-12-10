@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -30,7 +31,7 @@ func TestParseDockerLogsGroupsStructuredContinuationLines(t *testing.T) {
 		t.Fatalf("failed to write docker log stream: %v", err)
 	}
 
-	entries, err := parseDockerLogs(&stream, "", nil)
+	entries, err := parseDockerLogs(&stream, false, "", nil, nil, nil)
 	if err != nil {
 		t.Fatalf("failed to parse docker logs: %v", err)
 	}
@@ -120,6 +121,7 @@ func TestStreamingLogWriterLineBufferCap(t *testing.T) {
 				encoderMu:  &mu,
 				pipeWriter: pipeWriter,
 				wroteEntry: new(atomic.Bool),
+				head:       &streamHead{},
 			}
 			for _, chunk := range tt.writes {
 				if _, err := w.Write([]byte(chunk)); err != nil {
@@ -157,7 +159,7 @@ func TestFollowMonitorTearsDownStreamWhenDaemonDies(t *testing.T) {
 	rawReader, _ := io.Pipe()
 	tick := make(chan time.Time)
 
-	stream := newParsedLogStream(context.Background(), rawReader, models.LogOptions{Follow: true},
+	stream := newParsedLogStream(context.Background(), rawReader, false, models.LogOptions{Follow: true}, nil,
 		func(context.Context) error { return errors.New("daemon down") }, tick)
 
 	type result struct {
@@ -190,7 +192,7 @@ func TestFollowMonitorHeartbeatsOnlyWhenIdleAndStopsAfterClose(t *testing.T) {
 	rawReader, rawWriter := io.Pipe()
 	tick := make(chan time.Time)
 
-	stream := newParsedLogStream(context.Background(), rawReader, models.LogOptions{Follow: true},
+	stream := newParsedLogStream(context.Background(), rawReader, false, models.LogOptions{Follow: true}, nil,
 		func(context.Context) error { return nil }, tick)
 	reader := bufio.NewReader(stream)
 
@@ -233,4 +235,90 @@ func TestFollowMonitorHeartbeatsOnlyWhenIdleAndStopsAfterClose(t *testing.T) {
 	if consumed == 2 {
 		t.Fatal("follow monitor kept running after the stream ended")
 	}
+}
+
+func TestParsedLogStreamFlagsContinuationsAndKeepsFilteredTraceBodies(t *testing.T) {
+	var raw bytes.Buffer
+	stderr := stdcopy.NewStdWriter(&raw, stdcopy.Stderr)
+	stdout := stdcopy.NewStdWriter(&raw, stdcopy.Stdout)
+	_, _ = stderr.Write([]byte("2026-09-14T13:51:09.817Z ERROR Request failed\n2026-09-14T13:51:09.817Z \tat com.example.Main.run(Main.java:42)\n"))
+	_, _ = stdout.Write([]byte("2026-09-14T13:51:09.818Z INFO next request\n2026-09-14T13:51:09.818Z \tindented under a dropped head\n"))
+
+	stream := newParsedLogStream(context.Background(), io.NopCloser(&raw), false, models.LogOptions{Level: "ERROR"}, nil, nil, nil)
+	var entries []models.LogEntry
+	decoder := json.NewDecoder(stream)
+	for {
+		var entry models.LogEntry
+		if err := decoder.Decode(&entry); err != nil {
+			break
+		}
+		entries = append(entries, entry)
+	}
+
+	if len(entries) != 2 {
+		t.Fatalf("expected the ERROR line and its frame only, got %d: %#v", len(entries), entries)
+	}
+	if entries[0].Continuation || entries[0].Level != models.LogLevelError {
+		t.Fatalf("expected an unflagged ERROR head, got %#v", entries[0])
+	}
+	if !entries[1].Continuation || entries[1].Message != "at com.example.Main.run(Main.java:42)" {
+		t.Fatalf("expected the frame flagged as a continuation of the kept head, got %#v", entries[1])
+	}
+}
+
+func TestParseDockerLogsReadsUnframedTTYStream(t *testing.T) {
+	raw := strings.NewReader("2026-05-28T05:00:38.367Z ERROR: boom\n2026-05-28T05:00:39.000Z INFO: ok\n")
+
+	entries, err := parseDockerLogs(raw, true, "", nil, nil, nil)
+	if err != nil {
+		t.Fatalf("parse TTY stream: %v", err)
+	}
+	if len(entries) != 2 || entries[0].Stream != "stdout" {
+		t.Fatalf("expected 2 stdout entries, got %+v", entries)
+	}
+}
+
+func TestParsedLogsFilterByFields(t *testing.T) {
+	lines := "2026-05-28T05:00:38.367Z {\"level\":\"error\",\"user\":{\"id\":42},\"msg\":\"checkout failed\"}\n" +
+		"2026-05-28T05:00:38.368Z {\"level\":\"error\",\"user\":{\"id\":7},\"msg\":\"checkout failed\"}\n" +
+		"2026-05-28T05:00:38.369Z level=error user.id=42 msg=\"retrying\"\n" +
+		"2026-05-28T05:00:38.370Z plain line for user 42\n"
+	want := []string{
+		`{"level":"error","user":{"id":42},"msg":"checkout failed"}`,
+		`level=error user.id=42 msg="retrying"`,
+	}
+	filter, err := models.ParseFieldFilter("user.id=42")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	entries, err := parseDockerLogs(strings.NewReader(lines), true, "", nil, filter, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := entryMessages(entries); !slices.Equal(got, want) {
+		t.Fatalf("one-shot read kept %q, want %q", got, want)
+	}
+
+	stream := newParsedLogStream(context.Background(), io.NopCloser(strings.NewReader(lines)), true, models.LogOptions{Where: "user.id=42"}, nil, nil, nil)
+	decoder := json.NewDecoder(stream)
+	entries = nil
+	for {
+		var entry models.LogEntry
+		if err := decoder.Decode(&entry); err != nil {
+			break
+		}
+		entries = append(entries, entry)
+	}
+	if got := entryMessages(entries); !slices.Equal(got, want) {
+		t.Fatalf("stream kept %q, want %q", got, want)
+	}
+}
+
+func entryMessages(entries []models.LogEntry) []string {
+	messages := make([]string, len(entries))
+	for i, entry := range entries {
+		messages[i] = entry.Message
+	}
+	return messages
 }

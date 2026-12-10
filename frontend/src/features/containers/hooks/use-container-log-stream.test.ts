@@ -1,7 +1,10 @@
 import { act, renderHook } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import type { LogStreamHeartbeat } from "@/features/containers/api/get-container-logs-parsed";
+import type {
+	ContainerLogsOptions,
+	LogStreamHeartbeat,
+} from "@/features/containers/api/get-container-logs-parsed";
 
 import { useContainerLogStream } from "./use-container-log-stream";
 
@@ -60,14 +63,21 @@ async function drainMicrotasks(iterations = 500) {
 	}
 }
 
-function setup(options?: { maxLogLines?: number }) {
+function setup(options?: {
+	maxLogLines?: number;
+	getLogs?: () => Promise<TestEntry[]>;
+}) {
 	const controlled = createControlledStream();
-	const scrollToBottom = vi.fn();
+	const scrollToBottom = vi.fn<(behavior?: ScrollBehavior) => void>();
 	const renderCount = { current: 0 };
-	const streamLogs = vi.fn(
-		(_id: string, _host: string, _options: unknown, signal: AbortSignal) =>
-			controlled.stream(signal),
-	);
+	const streamLogs = vi.fn<
+		(
+			id: string,
+			host: string,
+			options: ContainerLogsOptions,
+			signal: AbortSignal,
+		) => ReturnType<typeof controlled.stream>
+	>((_id, _host, _options, signal) => controlled.stream(signal));
 
 	const hook = renderHook(() => {
 		renderCount.current += 1;
@@ -76,7 +86,9 @@ function setup(options?: { maxLogLines?: number }) {
 			host: "host-1",
 			tail: 100,
 			maxLogLines: options?.maxLogLines,
-			getLogs: vi.fn().mockResolvedValue([]),
+			getLogs:
+				options?.getLogs ??
+				vi.fn<() => Promise<TestEntry[]>>().mockResolvedValue([]),
 			streamLogs,
 			scrollToBottom,
 		});
@@ -132,6 +144,32 @@ describe("useContainerLogStream", () => {
 		});
 		expect(result.current.logs.map((e) => e.id)).toEqual([1, 2, 3, 4, 5]);
 		expect(scrollToBottom).toHaveBeenCalledTimes(2);
+	});
+
+	it("ignores a fetch that resolves after streaming started", async () => {
+		let resolveFetch: (entries: TestEntry[]) => void = () => {};
+		const { result, controlled } = setup({
+			getLogs: () =>
+				new Promise((resolve) => {
+					resolveFetch = resolve;
+				}),
+		});
+
+		await act(async () => {
+			void result.current.fetchLogs();
+			void result.current.startStreaming();
+			controlled.push(entry(2));
+			await drainMicrotasks();
+			vi.advanceTimersByTime(100);
+		});
+
+		await act(async () => {
+			resolveFetch([entry(1)]);
+			await drainMicrotasks();
+		});
+
+		expect(result.current.logs.map((e) => e.id)).toEqual([2]);
+		expect(result.current.isLoadingLogs).toBe(false);
 	});
 
 	it("caps the log buffer, dropping the oldest entries and reporting the count", async () => {

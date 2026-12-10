@@ -3,9 +3,12 @@ package logstore
 import (
 	"context"
 	"database/sql"
+	"fmt"
 	"log"
+	"sort"
 	"strings"
 	"time"
+	"unsafe"
 
 	"github.com/AmoabaKelvin/logdeck/internal/models"
 )
@@ -51,7 +54,10 @@ type ingestMsg struct {
 	// successfully. A transiently failed read must leave the generation's
 	// initial backfill pending so a retry still starts from creation.
 	complete bool
-	reason   string // non-empty when the generation is excluded from persistence
+	// through is the newest timestamp the read returned. A complete read saw
+	// both streams up to it, so it advances both watermarks.
+	through int64
+	reason  string // non-empty when the generation is excluded from persistence
 }
 
 // lineFromEntry converts a parsed hub/tail entry into a storable line. The
@@ -92,21 +98,22 @@ type writerState struct {
 	sealedMaxTS map[int64]int64
 	// nextSeq hands out the store-wide monotonic line number.
 	nextSeq int64
-	// unpacked caches the most recently decompressed block, held only for the
-	// span of one commit. A backfill re-read walks forward through time, so
-	// consecutive lines usually land in the same block.
-	unpacked      []sealedLine
-	unpackedRowid int64
+	// unpacked caches decoded blocks for the span of one commit. Concurrent
+	// producers interleave containers, so one block is not enough.
+	unpacked      map[int64][]sealedLine
+	unpackedBytes int
 	scratch       []byte
 }
 
+const maxDedupCacheBytes = 16 << 20
+
 func newWriterState() *writerState {
 	return &writerState{
-		refs:          make(map[genKey]int64),
-		hot:           make(map[int64]int),
-		sealedMaxTS:   make(map[int64]int64),
-		unpackedRowid: -1,
-		nextSeq:       1,
+		refs:        make(map[genKey]int64),
+		hot:         make(map[int64]int),
+		sealedMaxTS: make(map[int64]int64),
+		unpacked:    make(map[int64][]sealedLine),
+		nextSeq:     1,
 	}
 }
 
@@ -177,6 +184,7 @@ func (s *Store) writeLoop() {
 		// collide with stored positions, so refuse to ingest rather than corrupt
 		// the ordering. The store stays readable.
 		log.Printf("logstore: reading writer state failed, ingestion is disabled: %v", err)
+		s.health.StorageWrite(fmt.Errorf("ingestion is disabled: %w", err))
 		for range s.ingestCh { //nolint:revive // drain so producers never block
 		}
 		return
@@ -191,17 +199,32 @@ func (s *Store) writeLoop() {
 	// SQLite's single write lock; see janitorLoop.
 	batchesSinceRetain := 0
 
+	// failDelay throttles the writer after a failed commit: a dropped batch is
+	// re-read by backfill, and retrying at full speed makes that a CPU-bound
+	// loop. Sleeping here backpressures the producers.
+	var failDelay time.Duration
+
 	flush := func() {
 		if len(batch) == 0 {
 			return
 		}
 		if err := s.commit(batch, state); err != nil {
+			s.health.StorageWrite(err)
 			log.Printf("logstore: write batch failed (%d messages dropped): %v", len(batch), err)
 			// A failed transaction drops the whole batch. Mark every generation it
 			// carried, exactly like the sink's full-queue path: the next sync
 			// re-reads each one from its earliest dropped line, and the insert
 			// dedup makes that re-read safe.
 			s.markBatchGaps(batch)
+			failDelay = min(max(2*failDelay, minCommitBackoff), maxCommitBackoff)
+			time.Sleep(failDelay)
+		} else {
+			// failDelay is non-zero exactly while the writer is failing, so the
+			// recovery is recorded once rather than on every batch.
+			if failDelay != 0 {
+				s.health.StorageWrite(nil)
+			}
+			failDelay = 0
 		}
 		batch = batch[:0]
 		batchesSinceRetain++
@@ -225,7 +248,12 @@ func (s *Store) writeLoop() {
 		// file near its cap. A store under its cap evicts nothing and must not pay
 		// for a checkpoint here — that is what preserves the flood throughput
 		// ceiling. SQLite's automatic checkpoint keeps the WAL bounded otherwise.
-		if s.evictions.Load() != before {
+		// A running snapshot would make the checkpoint wait it out, so it is
+		// put off until the snapshot ends, which then asks for one: the WAL
+		// cannot wrap while the snapshot reads, and grows by everything ingested
+		// meanwhile.
+		evicted := s.evictions.Load() != before
+		if s.snapshots.Load() == 0 && (s.walGrew.Swap(false) || evicted) {
 			s.checkpoint()
 		}
 	}
@@ -266,7 +294,7 @@ func (s *Store) writeLoop() {
 func (s *Store) checkpoint() {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	_, _ = s.db.ExecContext(ctx, "PRAGMA wal_checkpoint(TRUNCATE)")
+	_, _ = s.writerDB.ExecContext(ctx, "PRAGMA wal_checkpoint(TRUNCATE)")
 }
 
 // markBatchGaps records a dropped-line gap for every generation in a batch the
@@ -296,7 +324,7 @@ func (s *Store) commit(batch []ingestMsg, state *writerState) error {
 
 	refs := state.refs
 
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := s.writerDB.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
@@ -308,9 +336,10 @@ func (s *Store) commit(batch []ingestMsg, state *writerState) error {
 	// written against.
 	s.dropInvalidated(state)
 
-	// The cached block belongs to the previous transaction's snapshot; retention
-	// may have deleted it since.
-	state.unpacked, state.unpackedRowid = nil, -1
+	// Cached blocks belong to the previous transaction's snapshot; retention
+	// may have deleted them since.
+	clear(state.unpacked)
+	state.unpackedBytes = 0
 
 	// Per-generation aggregates applied once at the end of the transaction.
 	type agg struct {
@@ -325,6 +354,13 @@ func (s *Store) commit(batch []ingestMsg, state *writerState) error {
 	newHot := make(map[int64]int)
 	nowMS := time.Now().UnixMilli()
 	insertedCount := int64(0)
+	// Every line uses the same dedup/insert statement. Prepare it once per
+	// batch so the driver reuses SQLite's compiled statement for all 500 rows.
+	insert, err := tx.PrepareContext(ctx, insertLineSQL)
+	if err != nil {
+		return err
+	}
+	defer insert.Close()
 
 	for _, msg := range batch {
 		ref, ok := refs[msg.key]
@@ -341,8 +377,13 @@ func (s *Store) commit(batch []ingestMsg, state *writerState) error {
 
 		if msg.kind == msgDone {
 			if msg.complete {
-				if _, err := tx.ExecContext(ctx,
-					"UPDATE containers SET initial_backfill_done = 1 WHERE id = ?", ref); err != nil {
+				if _, err := tx.ExecContext(ctx, `
+					UPDATE containers
+					SET initial_backfill_done = 1,
+					    stdout_wm_ns = max(stdout_wm_ns, ?),
+					    stderr_wm_ns = max(stderr_wm_ns, ?)
+					WHERE id = ?`,
+					msg.through, msg.through, ref); err != nil {
 					return err
 				}
 			}
@@ -355,7 +396,7 @@ func (s *Store) commit(batch []ingestMsg, state *writerState) error {
 			continue
 		}
 
-		inserted, err := s.insertLine(ctx, tx, state, ref, msg.line)
+		inserted, err := s.insertLine(ctx, tx, insert, state, ref, msg.line)
 		if err != nil {
 			return err
 		}
@@ -439,7 +480,7 @@ func upsertGeneration(ctx context.Context, tx *sql.Tx, key genKey, name, project
 // also read it). Note that this never drops a line by timestamp alone — only a
 // byte-identical line on the same stream in the same nanosecond, which is the
 // duplicate we are trying to avoid.
-func (s *Store) insertLine(ctx context.Context, tx *sql.Tx, state *writerState, ref int64, l line) (bool, error) {
+func (s *Store) insertLine(ctx context.Context, tx *sql.Tx, insert *sql.Stmt, state *writerState, ref int64, l line) (bool, error) {
 	sealed, err := s.sealedHasLine(ctx, tx, state, ref, l)
 	if err != nil {
 		return false, err
@@ -450,13 +491,7 @@ func (s *Store) insertLine(ctx context.Context, tx *sql.Tx, state *writerState, 
 
 	// The hot check is an index seek on (container_ref, ts_ns), the same B-tree
 	// the insert already touches.
-	result, err := tx.ExecContext(ctx, `
-		INSERT INTO log_lines (container_ref, ts_ns, stream, level, raw, seq)
-		SELECT ?, ?, ?, ?, ?, ?
-		WHERE NOT EXISTS (
-			SELECT 1 FROM log_lines
-			WHERE container_ref = ? AND ts_ns = ? AND stream = ? AND raw = ?
-		)`,
+	result, err := insert.ExecContext(ctx,
 		ref, l.tsNS, l.stream, l.level, l.raw, state.nextSeq,
 		ref, l.tsNS, l.stream, l.raw)
 	if err != nil {
@@ -472,13 +507,19 @@ func (s *Store) insertLine(ctx context.Context, tx *sql.Tx, state *writerState, 
 	return rows > 0, nil
 }
 
+const insertLineSQL = `INSERT INTO log_lines (container_ref, ts_ns, stream, level, raw, seq)
+	SELECT ?, ?, ?, ?, ?, ?
+	WHERE NOT EXISTS (
+		SELECT 1 FROM log_lines
+		WHERE container_ref = ? AND ts_ns = ? AND stream = ? AND raw = ?
+	)`
+
 // sealedHasLine reports whether a line is already inside one of the
 // generation's sealed blocks.
 //
-// Live ingestion never reaches the database here: its timestamps are newer than
-// anything sealed, which the writer already knows. Only a backfill re-reading a
-// window the store has kept gets this far, and then a block's filter usually
-// rules it out without decompressing.
+// Lines newer than all sealed blocks skip this check. Replayed or delayed live
+// lines also need it. The filter rejects absent lines cheaply; real duplicates
+// always pass the filter and need an exact comparison against decoded data.
 func (s *Store) sealedHasLine(ctx context.Context, tx *sql.Tx, state *writerState, ref int64, l line) (bool, error) {
 	if l.tsNS > state.sealedMaxTS[ref] {
 		return false, nil
@@ -517,8 +558,8 @@ func (s *Store) sealedHasLine(ctx context.Context, tx *sql.Tx, state *writerStat
 	}
 
 	for _, rowid := range candidates {
-		lines := state.unpacked
-		if state.unpackedRowid != rowid {
+		lines, cached := state.unpacked[rowid]
+		if !cached {
 			var payload []byte
 			if err := tx.QueryRowContext(ctx,
 				"SELECT payload FROM log_blocks WHERE rowid = ?", rowid).Scan(&payload); err != nil {
@@ -529,10 +570,18 @@ func (s *Store) sealedHasLine(ctx context.Context, tx *sql.Tx, state *writerStat
 			if err != nil {
 				return false, err
 			}
-			state.unpacked, state.unpackedRowid = lines, rowid
+			bytes := len(lines) * int(unsafe.Sizeof(sealedLine{}))
+			for _, sl := range lines {
+				bytes += len(sl.raw)
+			}
+			if state.unpackedBytes+bytes <= maxDedupCacheBytes {
+				state.unpacked[rowid] = lines
+				state.unpackedBytes += bytes
+			}
 		}
-		for _, sl := range lines {
-			if sl.tsNS == l.tsNS && sl.stream == l.stream && sl.raw == l.raw {
+		start := sort.Search(len(lines), func(i int) bool { return lines[i].tsNS >= l.tsNS })
+		for i := start; i < len(lines) && lines[i].tsNS == l.tsNS; i++ {
+			if sl := lines[i]; sl.stream == l.stream && sl.raw == l.raw {
 				return true, nil
 			}
 		}
@@ -572,7 +621,7 @@ func (s *Store) sealOneBlock(ref int64, state *writerState) (int, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := s.writerDB.BeginTx(ctx, nil)
 	if err != nil {
 		return 0, err
 	}

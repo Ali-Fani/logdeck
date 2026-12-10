@@ -4,7 +4,9 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"log"
 	"math"
+	"path/filepath"
 	"strings"
 	"time"
 )
@@ -17,6 +19,8 @@ const (
 	// maxTrimRounds bounds one global sweep; the next pass continues if the
 	// store is still over cap.
 	maxTrimRounds = 1000
+	// minFreeSpace is the least free disk space that does not count as low.
+	minFreeSpace = 64 * bytesPerMB
 )
 
 // logicalGroup is one logical container — every generation of a (host, name)
@@ -37,10 +41,13 @@ type logicalGroup struct {
 // pending is enough. The database file is never VACUUMed: SQLite reuses freed
 // pages, so the file plateaus at its high-water mark instead of shrinking, which
 // avoids a long exclusive lock.
+//
+// The same tick samples the free disk space for collection health.
 func (s *Store) janitorLoop(ctx context.Context) {
 	ticker := time.NewTicker(janitorInterval)
 	defer ticker.Stop()
 
+	s.checkSpace()
 	for {
 		select {
 		case <-ctx.Done():
@@ -50,8 +57,25 @@ func (s *Store) janitorLoop(ctx context.Context) {
 			case s.retainCh <- struct{}{}:
 			default: // a sweep is already pending
 			}
+			s.checkSpace()
 		}
 	}
+}
+
+// checkSpace records whether the disk under the database has room for the
+// store to grow to its total cap. A store already at its cap still needs
+// minFreeSpace for the write-ahead log and freed-page churn.
+func (s *Store) checkSpace() {
+	free, err := diskFree(filepath.Dir(s.path))
+	if err != nil {
+		return
+	}
+	size, err := s.DBSize()
+	if err != nil {
+		return
+	}
+	headroom := int64(s.limits().TotalMB)*bytesPerMB - size
+	s.health.StorageSpace(free, free < max(headroom, minFreeSpace))
 }
 
 // retain evicts oldest-first until every logical container is under the
@@ -60,6 +84,21 @@ func (s *Store) retain(ctx context.Context) error {
 	limits := s.limits()
 	perCap := int64(limits.PerContainerMB) * bytesPerMB
 	totalCap := int64(limits.TotalMB) * bytesPerMB
+
+	// Containers that left the engine long enough ago go first: their history
+	// is only clutter by now, and freeing it may spare a live container's logs
+	// from the caps below.
+	if limits.RemovedDays > 0 {
+		cutoff := time.Now().Add(-time.Duration(limits.RemovedDays) * 24 * time.Hour)
+		containers, lines, err := s.DeleteRemoved(ctx, cutoff)
+		if err != nil {
+			return err
+		}
+		if containers > 0 {
+			log.Printf("logstore: expired %d removed containers (%d lines) older than %d days",
+				containers, lines, limits.RemovedDays)
+		}
+	}
 
 	groups, err := s.loadGroups(ctx)
 	if err != nil {
@@ -235,7 +274,7 @@ func (s *Store) evictOldest(ctx context.Context, refs []int64, excess int64) (in
 func (s *Store) evictOldestBlocks(ctx context.Context, refs []int64, excess, boundTS int64) (int64, error) {
 	placeholders, args := refArgs(refs)
 
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := s.writerDB.BeginTx(ctx, nil)
 	if err != nil {
 		return 0, err
 	}
@@ -312,7 +351,7 @@ func (s *Store) evictOldestBlocks(ctx context.Context, refs []int64, excess, bou
 func (s *Store) evictOldestHotLines(ctx context.Context, refs []int64, excess, boundTS int64) (int64, error) {
 	placeholders, args := refArgs(refs)
 
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := s.writerDB.BeginTx(ctx, nil)
 	if err != nil {
 		return 0, err
 	}
@@ -382,7 +421,7 @@ func (s *Store) evictOldestHotLines(ctx context.Context, refs []int64, excess, b
 // still has lines is kept — its history is part of the logical container's
 // timeline.
 func (s *Store) pruneEmptyGenerations(ctx context.Context) error {
-	_, err := s.db.ExecContext(ctx, `
+	_, err := s.writerDB.ExecContext(ctx, `
 		DELETE FROM containers
 		WHERE removed_ms IS NOT NULL
 		  AND NOT EXISTS (SELECT 1 FROM log_lines WHERE container_ref = containers.id)
